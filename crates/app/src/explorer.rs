@@ -385,8 +385,9 @@ impl Explorer {
                 _ => {}
             }
         }
-        // With Shift held, the period key reports as ">" on macOS layouts.
-        if cmd && shift && matches!(ks.key.as_str(), "." | ">") {
+        // gpui reports ⌘⇧. as key ">" with the shift flag already cleared
+        // (it only keeps `shift` for lowercase letters), so match on the key.
+        if cmd && !shift && matches!(ks.key.as_str(), "." | ">") {
             return self.toggle_hidden(cx);
         }
         if cmd && !shift {
