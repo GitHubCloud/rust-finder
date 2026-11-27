@@ -9,6 +9,7 @@
 mod explorer;
 mod history;
 mod selection;
+mod text_input;
 mod theme;
 
 use gpui::{prelude::*, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions};

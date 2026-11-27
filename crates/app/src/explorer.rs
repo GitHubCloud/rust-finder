@@ -6,18 +6,24 @@ use std::{path::PathBuf, process::Command, rc::Rc, time::Duration};
 use futures::channel::mpsc;
 use notify::Watcher as _;
 
-use explorer_core::{format_modified, read_dir, EntryKind, FileEntry};
+use explorer_core::{format_modified, ops, read_dir, EntryKind, FileEntry};
 use gpui::{
-    div, list, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, FocusHandle,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, Render, SharedString, StyleRefinement,
-    Window,
+    div, list, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Render,
+    SharedString, StyleRefinement, Subscription, Task, Window,
 };
 
 use crate::{
     history::History,
     selection::{SelectModifiers, Selection},
+    text_input::{TextInput, TextInputEvent},
     theme::{self, Theme},
 };
+
+/// Width of the context menu.
+const MENU_WIDTH: f32 = 210.0;
+/// How long a status-bar notice stays visible.
+const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 /// Row height of the file list.
 const ROW_HEIGHT: f32 = 28.0;
@@ -35,6 +41,68 @@ pub enum LoadState {
     Idle,
     Loading,
     Failed(SharedString),
+}
+
+/// Whether the internal clipboard holds a copy or a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipOp {
+    Copy,
+    Cut,
+}
+
+/// The app's own clipboard (file paths). Interop with the system pasteboard
+/// comes with drag & drop in M5.
+#[derive(Debug, Clone)]
+struct Clipboard {
+    op: ClipOp,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct Notice {
+    text: String,
+    kind: NoticeKind,
+}
+
+/// An in-progress inline rename: the entry being renamed and its text field.
+struct RenameSession {
+    path: PathBuf,
+    input: Entity<TextInput>,
+    _subscription: Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Open,
+    Rename,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Trash,
+    NewFolder,
+    SelectAll,
+}
+
+#[derive(Debug, Clone)]
+struct MenuItem {
+    action: MenuAction,
+    label: &'static str,
+    enabled: bool,
+    /// Draw a separator line above this item.
+    separator: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenu {
+    anchor: Point<Pixels>,
+    items: Vec<MenuItem>,
 }
 
 pub struct Explorer {
@@ -57,6 +125,18 @@ pub struct Explorer {
     /// Watches `current_dir` so external changes show up without a manual
     /// reload. Recreated on every successful load.
     watcher: Option<notify::RecommendedWatcher>,
+
+    clipboard: Option<Clipboard>,
+    menu: Option<ContextMenu>,
+    rename: Option<RenameSession>,
+    notice: Option<Notice>,
+    /// Task that clears `notice` after a while; replaced on every new notice.
+    notice_task: Option<Task<()>>,
+    /// Paths to select once the next (re)load lands: created, renamed or
+    /// pasted items, so the user sees exactly what their action produced.
+    pending_select: Vec<PathBuf>,
+    /// Listener for the list regaining focus (ends an inline rename).
+    focus_sub: Option<Subscription>,
 }
 
 impl Explorer {
@@ -88,6 +168,13 @@ impl Explorer {
             favorites,
             home,
             watcher: None,
+            clipboard: None,
+            menu: None,
+            rename: None,
+            notice: None,
+            notice_task: None,
+            pending_select: Vec::new(),
+            focus_sub: None,
         };
         this.load_dir(start, cx);
         this
@@ -151,6 +238,9 @@ impl Explorer {
         let generation = self.load_generation;
         let show_hidden = self.show_hidden;
         self.selection.clear();
+        self.rename = None;
+        self.menu = None;
+        self.pending_select.clear();
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -182,6 +272,7 @@ impl Explorer {
                 self.list_state
                     .reset_with_uniform_height(len, px(ROW_HEIGHT));
                 self.watch_current_dir(cx);
+                self.apply_pending_selection(len);
             }
             Err(err) => {
                 self.entries = Rc::new(Vec::new());
@@ -191,6 +282,363 @@ impl Explorer {
         }
         self.selection.clear();
         cx.notify();
+    }
+
+    // ---- file operations --------------------------------------------------
+
+    /// Select the entries in `pending_select` (by path). Returns whether
+    /// anything matched; always consumes the list.
+    fn apply_pending_selection(&mut self, len: usize) -> bool {
+        let pending = std::mem::take(&mut self.pending_select);
+        if pending.is_empty() {
+            return false;
+        }
+        self.selection.clear();
+        let mut any = false;
+        for path in pending {
+            if let Some(i) = self.entries.iter().position(|e| e.path == path) {
+                self.selection.click(
+                    i,
+                    SelectModifiers {
+                        toggle: any,
+                        extend: false,
+                    },
+                    len,
+                );
+                any = true;
+            }
+        }
+        if let Some(cursor) = self.selection.cursor() {
+            self.list_state.scroll_to_reveal_item(cursor);
+        }
+        any
+    }
+
+    /// Show a transient message in the status bar. A newer notice replaces
+    /// the previous one and restarts its timer.
+    fn show_notice(&mut self, text: impl Into<String>, kind: NoticeKind, cx: &mut Context<Self>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            kind,
+        });
+        self.notice_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_DURATION).await;
+            this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Run a file operation off the UI thread, then reload the directory,
+    /// report the outcome, and select whatever the operation created.
+    fn perform_op(
+        &mut self,
+        cx: &mut Context<Self>,
+        op: impl FnOnce() -> anyhow::Result<(String, Vec<PathBuf>)> + Send + 'static,
+    ) {
+        self.menu = None;
+        self.rename = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { op() }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((msg, select)) => {
+                        this.show_notice(msg, NoticeKind::Info, cx);
+                        this.pending_select = select;
+                    }
+                    Err(err) => this.show_notice(err.to_string(), NoticeKind::Error, cx),
+                }
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    }
+
+    fn items(n: usize) -> String {
+        format!("{n} item{}", if n == 1 { "" } else { "s" })
+    }
+
+    /// `, 1 skipped` when a transfer skipped anything.
+    fn skipped_suffix(report: &ops::TransferReport) -> String {
+        match report.skipped.len() {
+            0 => String::new(),
+            n => format!(" · {n} skipped"),
+        }
+    }
+
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let msg = format!("{} copied — press ⌘V to paste", Self::items(paths.len()));
+        self.clipboard = Some(Clipboard {
+            op: ClipOp::Copy,
+            paths,
+        });
+        self.show_notice(msg, NoticeKind::Info, cx);
+    }
+
+    fn cut_selected(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let msg = format!("{} cut — press ⌘V to move", Self::items(paths.len()));
+        self.clipboard = Some(Clipboard {
+            op: ClipOp::Cut,
+            paths,
+        });
+        self.show_notice(msg, NoticeKind::Info, cx);
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.clipboard.clone() else {
+            return;
+        };
+        if clip.paths.is_empty() {
+            return;
+        }
+        let dest = self.current_dir.clone();
+        let n = clip.paths.len();
+        self.perform_op(cx, move || {
+            let (verb, report) = match clip.op {
+                ClipOp::Copy => ("Pasted", ops::copy_items(&clip.paths, &dest)?),
+                ClipOp::Cut => ("Moved", ops::move_items(&clip.paths, &dest)?),
+            };
+            let msg = format!("{verb} {}{}", Self::items(n), Self::skipped_suffix(&report));
+            Ok((msg, report.created))
+        });
+    }
+
+    fn trash_selected(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.perform_op(cx, move || {
+            let report = ops::trash_items(&paths)?;
+            let msg = format!(
+                "Moved {} to the Trash{}",
+                Self::items(paths.len()),
+                Self::skipped_suffix(&report)
+            );
+            Ok((msg, Vec::new()))
+        });
+    }
+
+    fn new_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = self.current_dir.clone();
+        self.perform_op(cx, move || {
+            let path = ops::new_folder(&dir, "untitled folder")?;
+            Ok(("New folder created".to_string(), vec![path]))
+        });
+    }
+
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let n = paths.len();
+        self.perform_op(cx, move || {
+            let report = ops::duplicate_items(&paths)?;
+            let msg = format!(
+                "Duplicated {}{}",
+                Self::items(n),
+                Self::skipped_suffix(&report)
+            );
+            Ok((msg, report.created))
+        });
+    }
+
+    /// Begin an inline rename of the entry at `index`, pre-selecting the name
+    /// without its extension like Finder does.
+    fn start_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            return;
+        }
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        let name = entry.name.clone();
+        let (stem, ext) = ops::split_extension(&name);
+        let select_end = if entry.kind == EntryKind::Directory || ext.is_empty() {
+            name.len()
+        } else {
+            stem.len()
+        };
+        let input = cx.new(|cx| TextInput::new(name, 0..select_end, cx));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Commit(text) => this.commit_rename(text.clone(), window, cx),
+                TextInputEvent::Cancel => this.cancel_rename(window, cx),
+            },
+        );
+        self.selection.select_only(index);
+        self.reveal_cursor();
+        self.rename = Some(RenameSession {
+            path: entry.path.clone(),
+            input: input.clone(),
+            _subscription: subscription,
+        });
+        input.read(cx).focus_handle.clone().focus(window, cx);
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.rename.take() else {
+            return;
+        };
+        self.focus_handle.focus(window, cx);
+        self.finish_rename(session, text, cx);
+    }
+
+    fn finish_rename(&mut self, session: RenameSession, text: String, cx: &mut Context<Self>) {
+        let name = text.trim().to_string();
+        if let Err(err) = ops::validate_name(&name) {
+            self.show_notice(err.to_string(), NoticeKind::Error, cx);
+            return;
+        }
+        let old = session.path.clone();
+        let new = old.with_file_name(&name);
+        if new == old {
+            return;
+        }
+        self.perform_op(cx, move || {
+            ops::rename(&old, &new)?;
+            Ok((format!("Renamed to “{name}”"), vec![new]))
+        });
+    }
+
+    /// Called when focus leaves the rename field without Enter/Escape
+    /// (e.g. the user clicked another row): keep what was typed.
+    fn commit_rename_on_focus_change(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .rename
+            .as_ref()
+            .map(|s| s.input.read(cx).text().to_string())
+        else {
+            return;
+        };
+        // Called from focus callbacks: no window handle, but focus has
+        // already moved on, so just finish the rename without refocusing.
+        let Some(session) = self.rename.take() else {
+            return;
+        };
+        self.finish_rename(session, text, cx);
+    }
+
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    // ---- context menu -----------------------------------------------------
+
+    fn open_menu(
+        &mut self,
+        anchor: Point<Pixels>,
+        on_entry: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        // Right-clicking an unselected row selects it, like Finder.
+        // (The row handler does this before calling us.)
+        self.commit_rename_on_focus_change(cx);
+        self.focus_handle.focus(window, cx);
+        let has_selection = !self.selection.is_empty();
+        let one = self.selection.single().is_some();
+        let can_paste = self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty());
+        let item = |action, label, enabled, separator| MenuItem {
+            action,
+            label,
+            enabled,
+            separator,
+        };
+        let items = if on_entry {
+            vec![
+                item(MenuAction::Open, "Open", one, false),
+                item(MenuAction::Rename, "Rename", one, false),
+                item(MenuAction::Duplicate, "Duplicate", has_selection, false),
+                item(MenuAction::Copy, "Copy", has_selection, true),
+                item(MenuAction::Cut, "Cut", has_selection, false),
+                item(MenuAction::Paste, "Paste", can_paste, false),
+                item(MenuAction::NewFolder, "New Folder", true, true),
+                item(MenuAction::Trash, "Move to Trash", has_selection, true),
+            ]
+        } else {
+            vec![
+                item(MenuAction::NewFolder, "New Folder", true, false),
+                item(MenuAction::Paste, "Paste", can_paste, true),
+                item(
+                    MenuAction::SelectAll,
+                    "Select All",
+                    !self.entries.is_empty(),
+                    true,
+                ),
+            ]
+        };
+        self.menu = Some(ContextMenu { anchor, items });
+        cx.notify();
+    }
+
+    fn on_row_right_click(
+        &mut self,
+        index: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if self.rename.is_none() && !self.selection.contains(index) {
+            self.selection.select_only(index);
+        }
+        self.open_menu(event.position, true, window, cx);
+    }
+
+    fn on_empty_area_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu(event.position, false, window, cx);
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.focus_handle.focus(window, cx);
+        match action {
+            MenuAction::Open => self.open_selected(cx),
+            MenuAction::Rename => {
+                if let Some(i) = self.selection.single() {
+                    self.start_rename(i, window, cx);
+                }
+            }
+            MenuAction::Copy => self.copy_selected(cx),
+            MenuAction::Cut => self.cut_selected(cx),
+            MenuAction::Paste => self.paste(cx),
+            MenuAction::Duplicate => self.duplicate_selected(cx),
+            MenuAction::Trash => self.trash_selected(cx),
+            MenuAction::NewFolder => self.new_folder(cx),
+            MenuAction::SelectAll => self.select_all(cx),
+        }
     }
 
     // ---- external changes -------------------------------------------------
@@ -277,22 +725,24 @@ impl Explorer {
                 let Ok(entries) = result else { return };
                 let len = entries.len();
                 this.entries = Rc::new(entries);
-                this.selection.clear();
-                if let Some(i) =
-                    cursor_name.and_then(|n| this.entries.iter().position(|e| e.name == n))
-                {
-                    this.selection.click(i, SelectModifiers::default(), len);
-                }
-                for path in selected_paths {
-                    if let Some(i) = this.entries.iter().position(|e| e.path == path) {
-                        this.selection.click(
-                            i,
-                            SelectModifiers {
-                                toggle: true,
-                                extend: false,
-                            },
-                            len,
-                        );
+                if !this.apply_pending_selection(len) {
+                    this.selection.clear();
+                    if let Some(i) =
+                        cursor_name.and_then(|n| this.entries.iter().position(|e| e.name == n))
+                    {
+                        this.selection.click(i, SelectModifiers::default(), len);
+                    }
+                    for path in selected_paths {
+                        if let Some(i) = this.entries.iter().position(|e| e.path == path) {
+                            this.selection.click(
+                                i,
+                                SelectModifiers {
+                                    toggle: true,
+                                    extend: false,
+                                },
+                                len,
+                            );
+                        }
                     }
                 }
                 this.list_state
@@ -363,7 +813,11 @@ impl Explorer {
         cx.notify();
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // While renaming, the text field owns the keyboard.
+        if self.rename.is_some() {
+            return;
+        }
         let ks = &event.keystroke;
         let (cmd, shift) = (ks.modifiers.platform, ks.modifiers.shift);
 
@@ -371,13 +825,7 @@ impl Explorer {
             match ks.key.as_str() {
                 "home" => return self.move_cursor_to(false, shift, cx),
                 "end" => return self.move_cursor_to(true, shift, cx),
-                _ => {}
-            }
-        }
-
-        // Arrow keys: move / extend, with Finder's Left = back, Right = open.
-        if !cmd {
-            match ks.key.as_str() {
+                // Finder's Left = back, Right = open.
                 "down" => return self.move_cursor(1, shift, cx),
                 "up" => return self.move_cursor(-1, shift, cx),
                 "left" if !shift => return self.go_back(cx),
@@ -385,26 +833,39 @@ impl Explorer {
                 _ => {}
             }
         }
-        // gpui reports ⌘⇧. as key ">" with the shift flag already cleared
-        // (it only keeps `shift` for lowercase letters), so match on the key.
-        if cmd && !shift && matches!(ks.key.as_str(), "." | ">") {
-            return self.toggle_hidden(cx);
-        }
-        if cmd && !shift {
-            match ks.key.as_str() {
-                "up" => return self.go_up(cx),
-                "down" => return self.open_selected(cx),
-                "a" => return self.select_all(cx),
-                "[" => return self.go_back(cx),
-                "]" => return self.go_forward(cx),
+        if cmd {
+            // gpui reports ⌘⇧. as key ">" and clears the shift flag for
+            // non-letter keys; letters keep shift (⌘⇧N arrives as "n"+shift).
+            match (ks.key.as_str(), shift) {
+                ("." | ">", _) => return self.toggle_hidden(cx),
+                ("up", false) => return self.go_up(cx),
+                ("down", false) => return self.open_selected(cx),
+                ("o", false) => return self.open_selected(cx),
+                ("a", false) => return self.select_all(cx),
+                ("[", false) => return self.go_back(cx),
+                ("]", false) => return self.go_forward(cx),
+                ("c", _) => return self.copy_selected(cx),
+                ("x", _) => return self.cut_selected(cx),
+                ("v", _) => return self.paste(cx),
+                ("d", false) => return self.duplicate_selected(cx),
+                ("backspace", false) => return self.trash_selected(cx),
+                ("n" | "N", true) => return self.new_folder(cx),
                 _ => {}
             }
+            return;
         }
-        if !cmd && !shift {
+        if !shift {
             match ks.key.as_str() {
-                "enter" => self.open_selected(cx),
+                // Finder: Return renames.
+                "enter" => {
+                    if let Some(i) = self.selection.single() {
+                        self.start_rename(i, window, cx);
+                    }
+                }
                 "escape" => {
-                    self.selection.clear();
+                    if self.menu.take().is_none() {
+                        self.selection.clear();
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -469,10 +930,23 @@ fn open_with_default_app(path: &std::path::Path) {
 // ---- rendering -------------------------------------------------------------
 
 impl Render for Explorer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let focus_handle = self.focus_handle.clone();
         let focus_handle_for_click = focus_handle.clone();
+        let this_for_focus = cx.entity();
+        if self.focus_sub.is_none() {
+            let handle = focus_handle.clone();
+            self.focus_sub = Some(window.on_focus_in(&handle, cx, move |_w, cx| {
+                // Focus came back to the list from the rename field: keep
+                // whatever was typed.
+                this_for_focus.update(cx, |this, cx| this.commit_rename_on_focus_change(cx));
+            }));
+        }
+        let menu_layer: Option<AnyElement> = self.menu.clone().map(|menu| {
+            self.render_menu(menu, &theme, window, cx)
+                .into_any_element()
+        });
 
         div()
             .id("root")
@@ -503,6 +977,7 @@ impl Render for Explorer {
                     .child(self.render_inspector(&theme)),
             )
             .child(self.render_status_bar(&theme))
+            .children(menu_layer)
     }
 }
 
@@ -673,6 +1148,21 @@ impl Explorer {
         let selection = self.selection.clone();
         let theme = t.clone();
         let loading = self.load_state == LoadState::Loading;
+        let rename = self.rename.as_ref().map(|r| {
+            let index = self
+                .entries
+                .iter()
+                .position(|e| e.path == r.path)
+                .unwrap_or(usize::MAX);
+            (index, r.input.clone())
+        });
+        let cut_paths: Rc<Vec<PathBuf>> = Rc::new(
+            self.clipboard
+                .as_ref()
+                .filter(|c| c.op == ClipOp::Cut)
+                .map(|c| c.paths.clone())
+                .unwrap_or_default(),
+        );
 
         let body: AnyElement = match &self.load_state {
             LoadState::Failed(err) => div()
@@ -702,6 +1192,23 @@ impl Explorer {
                     .get(index)
                     .is_some_and(|e| e.kind == EntryKind::Directory);
                 let this_click = this.clone();
+                let this_menu = this.clone();
+                let is_cut = cut_paths.contains(&entries[index].path);
+                let name_cell: AnyElement = match &rename {
+                    Some((i, input)) if *i == index => div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(22.0))
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.accent)
+                        .bg(theme.background)
+                        .text_color(theme.text)
+                        .child(input.clone())
+                        .into_any_element(),
+                    _ => row_name(&entries[index], is_selected, is_cut, &theme),
+                };
                 div()
                     .id(ElementId::Integer(index as u64))
                     .h(px(ROW_HEIGHT))
@@ -722,12 +1229,19 @@ impl Explorer {
                     .when(!is_selected, |el| {
                         el.hover(move |s: StyleRefinement| s.bg(theme.hover))
                     })
+                    // Keep clicks on rows away from the empty-area handlers.
+                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        this_menu.update(cx, |this, cx| {
+                            this.on_row_right_click(index, event, window, cx)
+                        });
+                    })
                     .on_click(move |event, window, cx| {
                         this_click
                             .update(cx, |this, cx| this.on_row_click(index, event, window, cx));
                     })
                     .child(row_icon(is_dir, is_selected, &theme))
-                    .child(row_name(&entries[index], is_selected, &theme))
+                    .child(name_cell)
                     .child(row_size(&entries[index], is_selected, &theme))
                     .child(row_kind(&entries[index], is_selected, &theme))
                     .child(row_modified(&entries[index], is_selected, &theme))
@@ -737,6 +1251,9 @@ impl Explorer {
             .into_any_element(),
         };
 
+        let this = cx.entity();
+        let this_empty = this.clone();
+        let this_empty_r = this.clone();
         div()
             .id("content")
             .flex_1()
@@ -747,11 +1264,27 @@ impl Explorer {
             .child(self.render_table_header(t))
             .child(
                 div()
+                    .id("content-body")
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
                     .when(loading, |el| el.opacity(0.6))
+                    // Clicking empty space clears the selection; right-click
+                    // opens the folder menu.
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        this_empty.update(cx, |this, cx| {
+                            this.commit_rename_on_focus_change(cx);
+                            this.focus_handle.focus(window, cx);
+                            this.selection.clear();
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        this_empty_r.update(cx, |this, cx| {
+                            this.on_empty_area_right_click(event, window, cx)
+                        });
+                    })
                     .child(body),
             )
     }
@@ -863,7 +1396,122 @@ impl Explorer {
             .border_color(t.border)
             .child(self.status_text())
             .child(div().flex_1())
+            .when_some(self.notice.clone(), |el, notice| {
+                let color = match notice.kind {
+                    NoticeKind::Info => t.accent,
+                    NoticeKind::Error => t.danger,
+                };
+                el.child(
+                    div()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(SharedString::from(notice.text)),
+                )
+            })
+            .child(div().flex_1())
             .child(SharedString::from(self.current_dir.display().to_string()))
+    }
+
+    /// The right-click menu: a full-window transparent layer that closes on
+    /// any click, with the menu itself positioned at the cursor.
+    fn render_menu(
+        &self,
+        menu: ContextMenu,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let this = cx.entity();
+        let vp = window.viewport_size();
+        let row_h = px(24.0);
+        let height = px(menu.items.len() as f32 * 26.0 + 8.0);
+        let mut x = menu.anchor.x;
+        let mut y = menu.anchor.y;
+        let max_x = vp.width - px(MENU_WIDTH) - px(8.0);
+        let max_y = vp.height - height - px(8.0);
+        if x > max_x {
+            x = max_x;
+        }
+        if y > max_y {
+            y = max_y;
+        }
+
+        let items = menu
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let this = this.clone();
+                let action = item.action;
+                div()
+                    .when(item.separator, |el| {
+                        el.border_t_1()
+                            .border_color(t.border)
+                            .mt(px(4.0))
+                            .pt(px(4.0))
+                    })
+                    .child(
+                        div()
+                            .id(ElementId::NamedInteger("menu-item".into(), i as u64))
+                            .h(row_h)
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .rounded_sm()
+                            .text_color(if item.enabled { t.text } else { t.disabled })
+                            .when(item.enabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s: StyleRefinement| {
+                                        s.bg(t.menu_hover).text_color(t.on_menu_hover)
+                                    })
+                                    .on_click(move |_e, window, cx| {
+                                        this.update(cx, |this, cx| {
+                                            this.run_menu_action(action, window, cx)
+                                        });
+                                    })
+                            })
+                            .child(item.label),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        let this_close = this.clone();
+        let this_close_r = this.clone();
+        div()
+            .id("menu-overlay")
+            .absolute()
+            .size_full()
+            .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                cx.stop_propagation();
+                this_close.update(cx, |this, cx| {
+                    this.menu = None;
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |_e, _w, cx| {
+                cx.stop_propagation();
+                this_close_r.update(cx, |this, cx| {
+                    this.menu = None;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(px(MENU_WIDTH))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .bg(t.menu_bg)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .text_sm()
+                    .children(items),
+            )
     }
 }
 
@@ -886,19 +1534,15 @@ fn row_icon(is_dir: bool, is_selected: bool, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn row_name(e: &FileEntry, is_selected: bool, t: &Theme) -> AnyElement {
-    let color = if e.kind == EntryKind::Directory {
-        t.text
-    } else if is_selected {
-        t.on_selection
-    } else {
-        t.text
-    };
+fn row_name(e: &FileEntry, is_selected: bool, is_cut: bool, t: &Theme) -> AnyElement {
+    let color = if is_selected { t.on_selection } else { t.text };
     div()
         .flex_1()
         .min_w_0()
         .overflow_hidden()
         .text_color(color)
+        // Items waiting to be moved elsewhere look dimmed, like Finder.
+        .when(is_cut && !is_selected, |el| el.opacity(0.45))
         .child(SharedString::from(e.name.clone()))
         .into_any_element()
 }

@@ -27,6 +27,10 @@ pub struct Theme {
     pub disabled: Rgba,
     /// Sidebar item for the directory currently shown.
     pub sidebar_active: Rgba,
+    /// Context menu background, hovered row, and text on the hovered row.
+    pub menu_bg: Rgba,
+    pub menu_hover: Rgba,
+    pub on_menu_hover: Rgba,
 }
 
 impl Theme {
@@ -46,6 +50,9 @@ impl Theme {
             cursor_ring: rgb(0x86868b),
             disabled: rgb(0xc7c7cc),
             sidebar_active: rgb(0xe3e3e6),
+            menu_bg: rgb(0xf7f7f9),
+            menu_hover: rgb(0x0a84ff),
+            on_menu_hover: rgb(0xffffff),
         }
     }
 
@@ -65,6 +72,9 @@ impl Theme {
             cursor_ring: rgb(0x98989d),
             disabled: rgb(0x58585c),
             sidebar_active: rgb(0x3a3a3c),
+            menu_bg: rgb(0x2f2f31),
+            menu_hover: rgb(0x0a84ff),
+            on_menu_hover: rgb(0xffffff),
         }
     }
 }

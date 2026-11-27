@@ -11,6 +11,8 @@ use std::{
 
 use anyhow::{bail, Context as _, Result};
 
+pub mod ops;
+
 /// One row in the file list.
 ///
 /// Cheap to clone (names + numbers only); the full path is kept so callers

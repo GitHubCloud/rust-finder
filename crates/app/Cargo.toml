@@ -16,4 +16,5 @@ gpui_platform.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 log.workspace = true
+unicode-segmentation.workspace = true
 notify.workspace = true
