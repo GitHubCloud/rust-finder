@@ -1,0 +1,232 @@
+# Explorer
+
+一个用 **Rust + GPUI** 从零打造的 macOS 文件管理器，定位类似 Windows Explorer：界面干净清爽，操作便捷人性。
+
+> 状态：**M1 骨架完成**（三栏布局 + HOME 目录列表）。项目处于早期开发阶段，详见 [工作计划](PLAN.md)。
+
+![Rust](https://img.shields.io/badge/rust-1.100-000000?logo=rust) ![Platform](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple) ![GPUI](https://img.shields.io/badge/GPUI-zed%40b47d928-blue)
+
+---
+
+## 目录
+
+- [设计理念](#设计理念)
+- [功能](#功能)
+- [界面布局](#界面布局)
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+- [构建与运行](#构建与运行)
+- [工程规范](#工程规范)
+- [项目结构](#项目结构)
+- [技术决策](#技术决策)
+- [路线图](#路线图)
+
+---
+
+## 设计理念
+
+1. **干净清爽** — 大量留白、统一的 8px 栅格、系统字体（SF Pro）、克制的强调色，侧栏 / 工具栏 / 状态栏使用独立的低对比底色，内容区永远是主角。自动跟随系统深浅色。
+2. **操作便捷** — 所有高频操作都有快捷键，鼠标和键盘都不需要切换"模式"。
+3. **人性化** — 操作有即时反馈（hover / 选中 / 过渡），危险操作有确认，删除先进废纸篓可恢复。
+
+---
+
+## 功能
+
+### 已实现（v0.1.0 pre / M1）
+
+| 功能 | 说明 |
+|---|---|
+| 三栏布局 | 侧栏（收藏 / 位置）、主内容区、检查器，右侧自动适应窗口 |
+| 目录列表 | 启动时列出用户主目录；Finder 风格排序（文件夹优先、不区分大小写） |
+| 列表列 | 名称、大小（二进制单位，如 `1.5 KB`）、种类、修改时间 |
+| 隐藏文件过滤 | 默认不显示 `.` 开头文件 |
+| 深浅色 | 跟随系统外观自动切换 |
+| 虚拟化列表 | 基于 GPUI `list()`，大目录只渲染可见行 |
+| 错误提示 | 目录无法打开时在内容区显示原因 |
+
+### 规划中
+
+| 里程碑 | 功能 |
+|---|---|
+| **M2 导航与选择** | 双击 / `⌘↓` 进入目录、`⌘↑` 回上级、前进 / 后退历史、路径面包屑、单击 / `⌘` 多选 / `⇧` 范围选 / 方向键移动、异步加载、`notify` 监听目录自动刷新 |
+| **M3 文件操作** | 打开、回车行内重命名、`⌘C` / `⌘X` / `⌘V`、`⌘⌫` 移到废纸篓、`⌘⇧N` 新建文件夹、右键菜单、操作反馈 toast |
+| **M4 视图与搜索** | 列排序、图标视图（缩放可调）、系统文件图标 + 缓存、递归模糊搜索、`⌘⇧.` 显示隐藏文件、检查器完整元数据 |
+| **M5 拖拽与打磨** | 内部拖拽移动 / 复制、与 Finder 互通拖入拖出、hover / 选中动画、强调色 token 化、快捷键总览 |
+| **M6 发布** | `.app` 打包、签名、性能与崩溃场景排查、分发 DMG |
+| **v0.2+** | 分栏（Miller columns）视图、标签页、多窗口、空格 Quick Look、压缩 / 解压、批量重命名、收藏 / 标签 / 智能文件夹、撤销 / 重做 |
+
+---
+
+## 界面布局
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ 工具栏：‹ ›  | 当前目录名                 N items            │
+├──────────┬───────────────────────────────────┬───────────────┤
+│ 侧栏     │ 名称        大小   种类   修改时间   │ 检查器        │
+│ 收藏     │ ▸ Documents                        │ (未选择)       │
+│  位置    │ · Notes.md        4 KB  MD    —    │               │
+│          │ · photo.png     1.2 MB  PNG   —    │               │
+│          │                                   │               │
+├──────────┴───────────────────────────────────┴───────────────┤
+│ 状态栏：N items                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 环境要求
+
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| macOS | 14+ | 仅支持 Apple Silicon / Intel 的较新系统，不兼容老版本 |
+| Rust | stable（开发时 1.100.0） | 通过 [rustup](https://rustup.rs) 安装 |
+| Command Line Tools | 任意近期版本 | `xcode-select --install` |
+
+> **不需要完整 Xcode。** GPUI 默认在编译期用 `xcrun metal` 编译 Metal 着色器，那需要完整 Xcode；本项目开启了 `gpui_platform` 的 `runtime_shaders` feature，改为运行时编译，只需 Command Line Tools 即可。
+
+---
+
+## 快速开始
+
+```bash
+# 1. 安装 Rust（已安装可跳过）
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 2. 安装 rustfmt / clippy（minimal profile 默认不带）
+rustup component add rustfmt clippy
+
+# 3. 克隆并运行
+git clone <repo-url> && cd file-explorer
+cargo run -p explorer-app
+```
+
+首次构建会拉取 Zed 仓库（GPUI 以 git 依赖引入）并编译数百个 crate，**大约需要 5–10 分钟**；之后增量构建只需几秒。
+
+---
+
+## 构建与运行
+
+所有命令在仓库根目录执行。
+
+### 开发构建
+
+```bash
+cargo run -p explorer-app            # 编译并启动（debug）
+cargo build -p explorer-app          # 只编译 → target/debug/explorer
+```
+
+### 发布构建
+
+```bash
+cargo build --release -p explorer-app
+./target/release/explorer
+```
+
+> 发布产物目前是一个独立的可执行文件（`target/release/explorer`），双击或从终端启动均可。`.app` bundle、图标、签名和 DMG 打包在 M6 完成。
+
+### 测试与检查
+
+```bash
+cargo test --workspace                                # 运行全部单测
+cargo clippy --workspace --all-targets -- -D warnings  # 静态检查，警告视为错误
+cargo fmt --all                                       # 格式化
+```
+
+`explorer-core` 的文件系统逻辑不依赖 UI，可单独测试：
+
+```bash
+cargo test -p explorer-core
+```
+
+### 沙箱 / CI 环境注意事项
+
+如果 Cargo 的默认目录 `~/.cargo` 不可写（例如在某些受限沙箱中），可以把缓存放到项目内：
+
+```bash
+export CARGO_HOME="$PWD/.cargo-home"   # 已在 .gitignore 中
+```
+
+### 升级 GPUI
+
+GPUI 仍在快速演进，API 变动频繁。本项目锁定 Zed 仓库的具体 commit（见根目录 [Cargo.toml](Cargo.toml) 的 `[workspace.dependencies]`）。升级步骤：
+
+1. 查 Zed 主分支最新 commit：`https://api.github.com/repos/zed-industries/zed/commits/main`
+2. 更根目录 `Cargo.toml` 中两处 `rev = "..."`
+3. `cargo update`，修复编译错误，**单独一个提交**，提交信息注明新 rev
+
+---
+
+## 工程规范
+
+- **分层**：文件系统逻辑全部放在 `explorer-core`，不依赖 gpui，必须可单测；UI 层只做渲染和事件分发
+- **线程**：文件系统 I/O 不进 UI 线程（M2 起全部异步）
+- **提交前**：`cargo fmt` + `cargo clippy -D warnings` + `cargo test` 必须全过
+- **提交信息**：`<里程碑>: <做了什么>`，例如 `M2: 支持前进后退历史`
+- **小步提交**：每个提交对应 [PLAN.md](PLAN.md) 中的一个勾选项
+
+---
+
+## 项目结构
+
+```
+file-explorer/
+├── Cargo.toml                 # workspace 根：成员、共享依赖、profile
+├── PLAN.md                    # 工作计划与进度看板（唯一的进度来源）
+├── crates/
+│   ├── core/                  # explorer-core：纯逻辑，无 UI 依赖
+│   │   └── src/lib.rs         #   FileEntry、read_dir、sort、format_size
+│   └── app/                   # explorer-app：GPUI 入口与视图
+│       └── src/
+│           ├── main.rs        #   Explorer 视图、三栏布局、列表渲染
+│           └── theme.rs       #   设计 token（颜色、字体），跟随系统外观
+└── target/                    # 构建产物（gitignore）
+```
+
+后续将新增 `crates/platform`（macOS 桥接：系统图标、废纸篓、Quick Look、Finder 拖拽协议），把 objc 调用隔离在 UI 代码之外。
+
+---
+
+## 技术决策
+
+| 决策 | 选择 | 原因 |
+|---|---|---|
+| UI 框架 | **GPUI**（Zed 的 GPU 渲染框架） | Rust 原生、Metal 渲染、声明式 + 响应式 Entity 模型，性能足够支撑大目录 |
+| GPUI 引入方式 | git 依赖 + 锁定 commit | crates.io 上的 0.2.2 已是一年前版本；锁 rev 避免上游 API 变动突然破坏构建 |
+| 着色器 | `runtime_shaders` | 无需完整 Xcode，降低贡献门槛 |
+| 平台层 | `gpui_platform` 只开 `font-kit` | macOS 用 Metal 渲染，`font-kit` 负责系统字体光栅化；wayland / x11 不需要 |
+| 目录遍历 | M1 用 `std::fs`，后续换 `ignore` crate | `ignore` 并行遍历且尊重 `.gitignore` / 隐藏规则，用于递归搜索 |
+| 目标系统 | macOS 14+ | 用户确认无需兼容老版本，可用更新的系统 API |
+
+### 计划引入的依赖
+
+| 用途 | crate |
+|---|---|
+| 目录遍历 | `ignore` |
+| 文件监听 | `notify` |
+| 移到废纸篓 | `trash` |
+| 模糊搜索 | `nucleo-matcher` |
+| macOS 桥接 | `objc2` + `objc2-foundation` + `objc2-app-kit` |
+| 时间格式化 | `time` |
+
+---
+
+## 路线图
+
+详细的任务拆分、验收标准见 [PLAN.md](PLAN.md)。
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M1 | 骨架跑起来：窗口、三栏布局、渲染 HOME | ✅ 完成 |
+| M2 | 导航与选择 | ⏳ 下一步 |
+| M3 | 文件操作 | ⬜ |
+| M4 | 视图与搜索 | ⬜ |
+| M5 | 拖拽与打磨 | ⬜ |
+| M6 | v0.1 发布 | ⬜ |
+
+---
+
+## 许可证
+
+MIT
