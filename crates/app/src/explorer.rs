@@ -508,6 +508,9 @@ impl Explorer {
             |this, _input, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Commit(text) => this.commit_rename(text.clone(), window, cx),
                 TextInputEvent::Cancel => this.cancel_rename(window, cx),
+                // Focus moved elsewhere (another row, the sidebar, another
+                // app): keep what was typed, like Finder.
+                TextInputEvent::Blur => this.commit_rename_on_blur(cx),
             },
         );
         self.selection.select_only(index);
@@ -548,7 +551,7 @@ impl Explorer {
 
     /// Called when focus leaves the rename field without Enter/Escape
     /// (e.g. the user clicked another row): keep what was typed.
-    fn commit_rename_on_focus_change(&mut self, cx: &mut Context<Self>) {
+    fn commit_rename_on_blur(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self
             .rename
             .as_ref()
@@ -582,7 +585,7 @@ impl Explorer {
         self.menu = None;
         // Right-clicking an unselected row selects it, like Finder.
         // (The row handler does this before calling us.)
-        self.commit_rename_on_focus_change(cx);
+        self.commit_rename_on_blur(cx);
         self.focus_handle.focus(window, cx);
         let has_selection = !self.selection.is_empty();
         let one = self.selection.single().is_some();
@@ -952,14 +955,6 @@ impl Render for Explorer {
         let theme = theme::current(cx);
         let focus_handle = self.focus_handle.clone();
         let focus_handle_for_click = focus_handle.clone();
-        let this_for_focus = cx.entity();
-        // Focus listeners are per-frame: register on every render, the way
-        // Zed does. Ends an inline rename when the list regains focus.
-        window
-            .on_focus_in(&focus_handle, cx, move |_w, cx| {
-                this_for_focus.update(cx, |this, cx| this.commit_rename_on_focus_change(cx));
-            })
-            .detach();
         let menu_layer: Option<AnyElement> = self.menu.clone().map(|menu| {
             self.render_menu(menu, &theme, window, cx)
                 .into_any_element()
@@ -1291,7 +1286,7 @@ impl Explorer {
                     // opens the folder menu.
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         this_empty.update(cx, |this, cx| {
-                            this.commit_rename_on_focus_change(cx);
+                            this.commit_rename_on_blur(cx);
                             this.focus_handle.focus(window, cx);
                             this.selection.clear();
                             cx.notify();

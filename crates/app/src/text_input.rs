@@ -24,6 +24,9 @@ pub enum TextInputEvent {
     Commit(String),
     /// Escape was pressed; discard the edit.
     Cancel,
+    /// The field lost focus (the user clicked elsewhere / switched app).
+    /// The owner decides whether that means "keep" or "discard".
+    Blur,
 }
 
 pub struct TextInput {
@@ -570,8 +573,17 @@ impl Element for TextField {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
+        // Focus listeners are per-frame: register on every render, the way
+        // Zed does. Report focus loss so the owner can finish the edit.
+        let handle = self.focus_handle.clone();
+        let this = cx.entity();
+        window
+            .on_focus_out(&handle, cx, move |_event, _window, cx| {
+                this.update(cx, |_input, cx| cx.emit(TextInputEvent::Blur));
+            })
+            .detach();
         div()
             .id("text-input")
             .key_context("TextInput")
