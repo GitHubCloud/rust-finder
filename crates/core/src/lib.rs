@@ -149,6 +149,21 @@ pub fn is_hidden_name(name: &str) -> bool {
     name.starts_with('.') && name != "." && name != ".."
 }
 
+/// Finder-style modification timestamp in local time, e.g. `Nov 27, 2026 14:19`.
+///
+/// Falls back to `—` when the time is unknown or out of range.
+pub fn format_modified(modified: Option<SystemTime>) -> String {
+    use chrono::{DateTime, Local};
+    modified
+        .map(|t| {
+            DateTime::<Local>::from(t)
+                .naive_local()
+                .format("%b %d, %Y %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
 /// Ensure a path exists and is a directory, otherwise return a helpful error.
 pub fn ensure_dir(path: &Path) -> Result<()> {
     let meta = fs::metadata(path).with_context(|| format!("cannot stat {}", path.display()))?;
@@ -224,6 +239,16 @@ mod tests {
         assert_eq!(entries[0].extension, "bin");
         assert!(entries[0].modified.is_some());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn format_modified_handles_known_and_missing() {
+        assert_eq!(format_modified(None), "—");
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let s = format_modified(Some(t));
+        assert!(s.contains("2001"), "{s}");
+        // e.g. "Sep 09, 2001 09:46" — exact date depends on the local timezone.
+        assert_eq!(s.len(), "Sep 09, 2001 09:46".len());
     }
 
     #[test]

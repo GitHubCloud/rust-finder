@@ -19,6 +19,12 @@ pub struct Theme {
     pub danger: Rgba,
     pub selection: Rgba,
     pub on_selection: Rgba,
+    /// Row background while the mouse is over it.
+    pub hover: Rgba,
+    /// Ring around the keyboard cursor when it is not part of the selection.
+    pub cursor_ring: Rgba,
+    /// Disabled toolbar buttons.
+    pub disabled: Rgba,
 }
 
 impl Theme {
@@ -34,6 +40,9 @@ impl Theme {
             danger: rgb(0xd70015),
             selection: rgb(0x0a84ff),
             on_selection: rgb(0xffffff),
+            hover: rgb(0xf0f0f2),
+            cursor_ring: rgb(0x86868b),
+            disabled: rgb(0xc7c7cc),
         }
     }
 
@@ -49,12 +58,15 @@ impl Theme {
             danger: rgb(0xff453a),
             selection: rgb(0x0a84ff),
             on_selection: rgb(0xffffff),
+            hover: rgb(0xf0f0f2),
+            cursor_ring: rgb(0x86868b),
+            disabled: rgb(0xc7c7cc),
         }
     }
 }
 
-/// Register observers so the UI re-renders when the user toggles the system
-/// appearance. Call once at startup.
+/// Marker for future use (e.g. registering a theme registry). Kept so call
+/// sites don't need to change when appearance observers are added.
 pub fn init(_cx: &mut App) {}
 
 /// Theme matching the current system appearance.
