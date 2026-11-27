@@ -1,0 +1,16 @@
+[package]
+name = "explorer-app"
+description = "A clean, keyboard-friendly macOS file manager built with GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "explorer"
+path = "src/main.rs"
+
+[dependencies]
+explorer-core = { path = "../core" }
+gpui.workspace = true
+gpui_platform.workspace = true
+anyhow.workspace = true

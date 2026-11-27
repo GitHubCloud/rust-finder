@@ -1,0 +1,9 @@
+[package]
+name = "explorer-core"
+description = "File system domain logic for the Explorer app (no UI dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
