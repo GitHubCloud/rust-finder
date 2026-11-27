@@ -962,6 +962,15 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A click inside the rename field of this very row must not move
+        // focus (that would end the rename) or change the selection.
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|r| self.entries.get(index).is_some_and(|e| e.path == r.path))
+        {
+            return;
+        }
         self.focus_handle.focus(window, cx);
         let ClickEvent::Mouse(mouse) = event else {
             return;

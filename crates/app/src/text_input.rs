@@ -169,20 +169,40 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        let (cmd, shift) = (ks.modifiers.platform, ks.modifiers.shift);
+        let (cmd, alt, shift) = (ks.modifiers.platform, ks.modifiers.alt, ks.modifiers.shift);
         // Typing is routed through the platform input handler (IME); only
         // navigation/editing keys are handled here.
-        let handled = true;
         if cmd {
-            match ks.key.as_str() {
-                "a" | "A" => {
+            match (ks.key.as_str(), shift) {
+                ("a" | "A", _) => {
                     self.selected_range = 0..self.content.len();
                     self.selection_reversed = false;
                     window.notify_text_selection_changed(&self.focus_handle);
                 }
-                "c" | "C" => self.copy(cx),
-                "x" | "X" => self.cut(window, cx),
-                "v" | "V" => self.paste(window, cx),
+                ("c" | "C", _) => self.copy(cx),
+                ("x" | "X", _) => self.cut(window, cx),
+                ("v" | "V", _) => self.paste(window, cx),
+                // macOS: ⌘←/⌘→ jump to the start/end of the line.
+                ("left", false) => self.move_to(0, window, cx),
+                ("left", true) => self.select_to(0, window, cx),
+                ("right", false) => self.move_to(self.content.len(), window, cx),
+                ("right", true) => self.select_to(self.content.len(), window, cx),
+                ("backspace", false) => self.delete_range(0..self.cursor_offset(), window, cx),
+                _ => return,
+            }
+        } else if alt {
+            let cursor = self.cursor_offset();
+            match (ks.key.as_str(), shift) {
+                // macOS: ⌥←/⌥→ move by word.
+                ("left", false) => self.move_to(prev_word_start(&self.content, cursor), window, cx),
+                ("left", true) => {
+                    self.select_to(prev_word_start(&self.content, cursor), window, cx)
+                }
+                ("right", false) => self.move_to(next_word_end(&self.content, cursor), window, cx),
+                ("right", true) => self.select_to(next_word_end(&self.content, cursor), window, cx),
+                ("backspace", false) => {
+                    self.delete_range(prev_word_start(&self.content, cursor)..cursor, window, cx)
+                }
                 _ => return,
             }
         } else {
@@ -220,9 +240,23 @@ impl TextInput {
                 _ => return,
             }
         }
-        if handled {
-            cx.stop_propagation();
+        cx.stop_propagation();
+    }
+
+    /// Delete an explicit byte range (used by word/line deletions), placing
+    /// the cursor at the start of the removed range.
+    fn delete_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if range.is_empty() {
+            return;
         }
+        self.selected_range = range.clone();
+        self.selection_reversed = false;
+        self.replace_text_in_range(None, "", window, cx);
     }
 
     fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,6 +472,47 @@ impl EntityInputHandler for TextInput {
     }
 }
 
+/// Start of the word before byte `offset` (macOS ⌥← semantics: skip any
+/// trailing punctuation, then the run of word characters). Word characters
+/// are letters, digits and `_`.
+pub fn prev_word_start(content: &str, offset: usize) -> usize {
+    let chars: Vec<(usize, char)> = content.char_indices().collect();
+    let mut pos = chars
+        .iter()
+        .position(|(i, _)| *i >= offset)
+        .unwrap_or(chars.len());
+    while pos > 0 && !is_word_char(chars[pos - 1].1) {
+        pos -= 1;
+    }
+    while pos > 0 && is_word_char(chars[pos - 1].1) {
+        pos -= 1;
+    }
+    chars.get(pos).map(|(i, _)| *i).unwrap_or(content.len())
+}
+
+/// End of the word after byte `offset` (macOS ⌥→ semantics).
+pub fn next_word_end(content: &str, offset: usize) -> usize {
+    let chars: Vec<(usize, char)> = content.char_indices().collect();
+    let mut pos = chars
+        .iter()
+        .position(|(i, _)| *i >= offset)
+        .unwrap_or(chars.len());
+    while pos < chars.len() && !is_word_char(chars[pos].1) {
+        pos += 1;
+    }
+    while pos < chars.len() && is_word_char(chars[pos].1) {
+        pos += 1;
+    }
+    pos.saturating_sub(1)
+        .checked_sub(0)
+        .and_then(|p| chars.get(p).map(|(i, c)| i + c.len_utf8()))
+        .unwrap_or(content.len())
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 // ---- rendering ---------------------------------------------------------------
 
 struct TextField {
@@ -635,4 +710,41 @@ impl Render for TextInput {
 #[allow(dead_code)]
 fn _assert_into_element(x: AnyElement) -> gpui::AnyElement {
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_navigation_like_macos() {
+        let s = "APC_questions 2026-示例.docx";
+        let len = s.len();
+        // From the end, ⌥← lands on the start of "docx" (like macOS).
+        let p = prev_word_start(s, len);
+        assert_eq!(&s[p..], "docx");
+        // Again: skip the "." and land on "示例" (CJK is alphanumeric).
+        let p = prev_word_start(s, p);
+        assert_eq!(&s[p..p + 6], "示例");
+        // Again: skip "-" and land on "2026".
+        let p = prev_word_start(s, p);
+        assert_eq!(&s[p..p + 4], "2026");
+        // ⌥→ from 0 goes to the end of "APC_questions".
+        assert_eq!(next_word_end(s, 0), "APC_questions".len());
+        // ⌥→ over the space lands at the end of "2026".
+        assert_eq!(
+            next_word_end(s, "APC_questions".len()),
+            "APC_questions 2026".len()
+        );
+    }
+
+    #[test]
+    fn word_navigation_at_edges() {
+        assert_eq!(prev_word_start("abc", 0), 0);
+        assert_eq!(next_word_end("abc", 3), 3);
+        assert_eq!(prev_word_start("", 0), 0);
+        assert_eq!(next_word_end("", 0), 0);
+        // From before "b", ⌥← goes to the start of "a" (the previous word).
+        assert_eq!(prev_word_start("a b", 2), 0);
+    }
 }
