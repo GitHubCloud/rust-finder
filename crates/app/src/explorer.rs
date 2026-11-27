@@ -244,6 +244,10 @@ impl Explorer {
     }
 
     fn run_search(&mut self, generation: u64, cx: &mut Context<Self>) {
+        // A newer query (or a navigation) superseded this debounce.
+        if generation != self.search_generation {
+            return;
+        }
         let Some(query) = self.search_query.clone() else {
             self.search_hits = None;
             self.reload(cx);
@@ -257,6 +261,7 @@ impl Explorer {
         self.load_generation += 1;
         self.selection.clear();
         self.rename = None;
+        self.load_state = LoadState::Loading;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let hits = cx
@@ -348,8 +353,10 @@ impl Explorer {
         if self.is_searching() || self.search_hits.is_some() {
             self.search_hits = None;
             self.search_query = None;
-            self.search_generation += 1;
+            // Clearing emits Changed(""), which schedules a reload; bump the
+            // generation afterwards so that stale debounce is dropped.
             self.search_input.update(cx, |input, cx| input.clear(cx));
+            self.search_generation += 1;
         }
 
         cx.spawn(async move |this, cx| {
@@ -1074,6 +1081,7 @@ impl Explorer {
 
     fn status_text(&self) -> String {
         match &self.load_state {
+            LoadState::Loading if self.is_searching() => "Searching…".to_string(),
             LoadState::Loading => "Loading…".to_string(),
             LoadState::Failed(_) => "Unable to display this folder".to_string(),
             LoadState::Idle if self.is_searching() => {
@@ -1155,7 +1163,7 @@ impl Render for Explorer {
                     .flex()
                     .flex_row()
                     .child(self.render_sidebar(&theme, cx))
-                    .child(self.render_content(&theme, cx))
+                    .child(self.render_content(&theme, window, cx))
                     .child(self.render_inspector(&theme, cx)),
             )
             .child(self.render_status_bar(&theme))
@@ -1354,7 +1362,12 @@ impl Explorer {
             .child(sidebar_section("Locations", t, locations))
     }
 
-    fn render_content(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let this = cx.entity();
         let entries = Rc::clone(&self.entries);
         let selection = self.selection.clone();
@@ -1369,6 +1382,7 @@ impl Explorer {
             (index, r.input.clone())
         });
         let search_hits = self.search_hits.clone();
+        let name_width = name_column_width(window.viewport_size().width);
         let cut_paths: Rc<Vec<PathBuf>> = Rc::new(
             self.clipboard
                 .as_ref()
@@ -1431,6 +1445,7 @@ impl Explorer {
                         is_selected,
                         is_cut,
                         &theme,
+                        name_width,
                     ),
                 };
                 div()
@@ -1864,23 +1879,104 @@ fn row_icon(is_dir: bool, is_selected: bool, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// Width available to the Name column for a window of `viewport_width`.
+/// Fixed chrome: sidebar, inspector, the three other columns and paddings.
+fn name_column_width(viewport_width: Pixels) -> f32 {
+    const CHROME: f32 = 190.0 + 230.0 + COL_SIZE + COL_KIND + COL_MODIFIED + 80.0;
+    (viewport_width.as_f32() - CHROME).max(120.0)
+}
+
+/// Shorten `text` from the middle to fit roughly `width` px, keeping the
+/// start (what makes a name recognisable) and the end (usually the
+/// extension). Returns the shortened label and whether it was shortened.
+fn middle_ellipsize(text: &str, width: f32) -> (String, bool) {
+    // Average glyph advance for the UI font is ~7px; CJK glyphs are ~13px.
+    let estimate = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| if (c as u32) > 0x2E7F { 13.0 } else { 7.0 })
+            .sum()
+    };
+    if estimate(text) <= width {
+        return (text.to_string(), false);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let budget = (width - 8.0).max(20.0);
+    // Walk inward from both ends until the halves plus "…" fill the budget.
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    let mut used = 8.0;
+    let mut next_head = true;
+    while head + tail < chars.len() {
+        // Strictly alternate so both the recognisable start and the
+        // extension survive; if one side cannot afford its next glyph, spend
+        // the budget on the other side instead of stopping.
+        let mut take_from_head = next_head;
+        if take_from_head && used + head_cjk(chars[head]) > budget {
+            take_from_head = false;
+        }
+        let cost = if take_from_head {
+            head_cjk(chars[head])
+        } else {
+            head_cjk(chars[chars.len() - 1 - tail])
+        };
+        if used + cost > budget {
+            break;
+        }
+        used += cost;
+        if take_from_head {
+            head += 1;
+        } else {
+            tail += 1;
+        }
+        next_head = !next_head;
+    }
+    let shortened: String = chars[..head]
+        .iter()
+        .chain(std::iter::once(&'…'))
+        .chain(chars[chars.len() - tail..].iter())
+        .collect();
+    (shortened, true)
+}
+
+#[inline]
+fn head_cjk(c: char) -> f32 {
+    if (c as u32) > 0x2E7F {
+        13.0
+    } else {
+        7.0
+    }
+}
+
 fn row_name(
     e: &FileEntry,
     display_path: Option<&str>,
     is_selected: bool,
     is_cut: bool,
     t: &Theme,
+    name_width: f32,
 ) -> AnyElement {
     let color = if is_selected { t.on_selection } else { t.text };
     // Search results show where the item lives, relative to the folder.
-    let label = display_path.unwrap_or(e.name.as_str()).to_string();
+    let full = display_path.unwrap_or(e.name.as_str()).to_string();
+    let (label, shortened) = middle_ellipsize(&full, name_width);
     div()
+        .id(SharedString::from(format!("name-{}", e.path.display())))
         .flex_1()
         .min_w_0()
         .overflow_hidden()
+        .whitespace_nowrap()
         .text_color(color)
         // Items waiting to be moved elsewhere look dimmed, like Finder.
         .when(is_cut && !is_selected, |el| el.opacity(0.45))
+        // Hover shows the full name when it had to be shortened.
+        .when(shortened, |el| {
+            el.tooltip(move |_w, cx| {
+                cx.new(|_| TooltipLabel {
+                    text: SharedString::from(full.clone()),
+                })
+                .into()
+            })
+        })
         .child(SharedString::from(label))
         .into_any_element()
 }
@@ -1923,6 +2019,30 @@ fn row_modified(e: &FileEntry, is_selected: bool, t: &Theme) -> AnyElement {
 }
 
 // ---- shared helpers -----------------------------------------------------------
+
+/// Plain text tooltip bubble.
+struct TooltipLabel {
+    text: SharedString,
+}
+
+impl Render for TooltipLabel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::current(cx);
+        div()
+            .px_2()
+            .py_1()
+            .max_w(px(480.0))
+            .rounded_md()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.menu_bg)
+            .text_color(t.text)
+            .text_xs()
+            .shadow_md()
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
 
 fn sidebar_section(title: &str, t: &Theme, items: Vec<AnyElement>) -> impl IntoElement {
     div()
@@ -1967,6 +2087,28 @@ fn kind_label(e: &FileEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_ellipsize_keeps_head_and_tail() {
+        let (short, changed) = middle_ellipsize("short.txt", 500.0);
+        assert!(!changed);
+        assert_eq!(short, "short.txt");
+
+        let long = "AE Agent Knowledges/APC Docs/APC questions_20260402 示例.xlsx";
+        let (short, changed) = middle_ellipsize(long, 200.0);
+        assert!(changed);
+        assert!(short.contains('…'));
+        assert!(short.starts_with("AE Agent"));
+        assert!(short.ends_with("示例.xlsx"), "{short}");
+        assert!(short.len() < long.len());
+    }
+
+    #[test]
+    fn middle_ellipsize_tiny_budget_still_yields_a_label() {
+        let (short, changed) = middle_ellipsize("a-very-long-file-name.pdf", 10.0);
+        assert!(changed);
+        assert!(short.contains('…'));
+    }
 
     #[test]
     fn breadcrumbs_split_into_clickable_prefixes() {

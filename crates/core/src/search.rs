@@ -1,18 +1,36 @@
 //! Recursive, fuzzy file-name search inside a directory.
 //!
-//! Synchronous and meant to run on a background thread; results are capped
-//! so a huge tree cannot stall the caller. Hidden files are skipped unless
-//! asked for, and version-control internals (`.git`) are never descended
-//! into because they drown out everything else.
+//! Synchronous and meant to run on a background thread. The walk uses the
+//! `ignore` crate's parallel walker, so it is multi-threaded and honours
+//! `.gitignore` files; dependency and build caches (`node_modules`, `target`,
+//! …) are skipped because they would drown out everything else. Hidden files
+//! are skipped unless asked for.
 
 use std::{
     path::{Path, PathBuf},
-    vec,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher as _};
 
 use crate::FileEntry;
+
+/// Directories that are never descended into: dependency and build caches
+/// with tens of thousands of files that nobody searches for by hand.
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".build",
+    "Pods",
+    "__pycache__",
+    ".cache",
+    ".next",
+    ".gradle",
+    ".turbo",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -49,54 +67,61 @@ pub fn search(root: &Path, query: &str, opts: SearchOptions) -> Vec<SearchHit> {
     if query.is_empty() {
         return Vec::new();
     }
-    let matcher = SkimMatcherV2::default();
-    let query_lower = query.to_lowercase();
-    let mut hits: Vec<(i64, SearchHit)> = Vec::new();
     let root = root.to_path_buf();
+    let query_lower = query.to_lowercase();
+    let matcher = SkimMatcherV2::default();
 
-    // Explicit stack instead of recursion so deep trees cannot overflow.
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in read.flatten() {
-            let entry = FileEntry::from_dir_entry(&item);
-            let name = entry.name.as_str();
-            if name == ".git" {
-                continue;
+    // Collect candidate paths from the parallel walker over a channel, score
+    // them on this thread, and stop early once we have plenty of hits.
+    let (tx, rx) = mpsc::channel::<PathBuf>();
+    let seen = AtomicUsize::new(0);
+    let stop_after = opts.max_results * 4;
+    let mut walker = ignore::WalkBuilder::new(&root);
+    let builder = walker
+        .hidden(!opts.include_hidden)
+        .git_ignore(true)
+        .max_depth(Some(opts.max_depth + 1))
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            name != ".git" && !SKIP_DIRS.contains(&name.as_ref())
+        });
+    builder.build_parallel().run(|| {
+        let tx = tx.clone();
+        let seen = &seen;
+        Box::new(move |result| {
+            if seen.load(Ordering::Relaxed) > stop_after {
+                return ignore::WalkState::Quit;
             }
-            if entry.hidden && !opts.include_hidden {
-                continue;
+            if let Ok(entry) = result {
+                if entry.depth() == 0 {
+                    return ignore::WalkState::Continue;
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(entry.into_path());
             }
-            if entry.kind == crate::EntryKind::Directory && depth < opts.max_depth {
-                stack.push((entry.path.clone(), depth + 1));
-            }
-            let display_path = match entry.path.strip_prefix(&root) {
+            ignore::WalkState::Continue
+        })
+    });
+    drop(tx);
+
+    let mut hits: Vec<(i64, SearchHit)> = rx
+        .into_iter()
+        .filter_map(|path| {
+            let entry = FileEntry::from_path(&path);
+            let score = matcher.fuzzy_match(&entry.name.to_lowercase(), &query_lower)?;
+            let display_path = match path.strip_prefix(&root) {
                 Ok(rel) => rel.to_string_lossy().into_owned(),
-                Err(_) => entry.path.to_string_lossy().into_owned(),
+                Err(_) => path.to_string_lossy().into_owned(),
             };
-            // Case-insensitive fuzzy match on the file name.
-            if let Some(score) = matcher.fuzzy_match(&name.to_lowercase(), &query_lower) {
-                hits.push((
-                    score,
-                    SearchHit {
-                        entry,
-                        display_path,
-                    },
-                ));
-            }
-        }
-        if hits.len() >= opts.max_results * 4 {
-            // Keep the best so far so memory stays bounded on huge trees.
-            hits.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.display_path.cmp(&b.1.display_path))
-            });
-            hits.truncate(opts.max_results);
-        }
-    }
-
+            Some((
+                score,
+                SearchHit {
+                    entry,
+                    display_path,
+                },
+            ))
+        })
+        .collect();
     hits.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.display_path.cmp(&b.1.display_path))
@@ -105,9 +130,15 @@ pub fn search(root: &Path, query: &str, opts: SearchOptions) -> Vec<SearchHit> {
     hits.into_iter().map(|(_, hit)| hit).collect()
 }
 
+/// Whether `path` would be descended into by [`search`].
+pub fn is_skipped_dir_name(name: &str) -> bool {
+    name == ".git" || SKIP_DIRS.contains(&name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EntryKind;
 
     fn tmp(tag: &str) -> PathBuf {
         let dir =
@@ -129,6 +160,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].display_path, "projects/notes/todo.md");
         assert_eq!(hits[0].entry.name, "todo.md");
+        assert_eq!(hits[0].entry.kind, EntryKind::File);
 
         let hits = search(&root, "readme", SearchOptions::default());
         assert_eq!(hits[0].display_path, "README.md");
@@ -168,6 +200,18 @@ mod tests {
         let paths: Vec<&str> = hits.iter().map(|h| h.display_path.as_str()).collect();
         assert!(paths.contains(&".config/settings-config"));
         assert!(!paths.iter().any(|p| p.starts_with(".git")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dependency_caches_are_skipped() {
+        let root = tmp("caches");
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/needle.js"), b"").unwrap();
+        std::fs::write(root.join("needle.txt"), b"").unwrap();
+        let hits = search(&root, "needle", SearchOptions::default());
+        let paths: Vec<&str> = hits.iter().map(|h| h.display_path.as_str()).collect();
+        assert_eq!(paths, ["needle.txt"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

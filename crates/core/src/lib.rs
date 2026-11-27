@@ -167,12 +167,31 @@ impl FileEntry {
     pub(crate) fn from_dir_entry(entry: &fs::DirEntry) -> Self {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
+        Self::from_parts(name, path, entry.metadata().err().map(|_| ()))
+    }
 
+    /// Build an entry for an arbitrary path (used by search, which walks
+    /// with a different iterator than `read_dir`).
+    pub(crate) fn from_path(path: &Path) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        Self::from_parts(name, path.to_path_buf(), None)
+    }
+
+    /// Shared constructor. `force_symlink_meta` is `Some` when the primary
+    /// metadata call already failed, so we go straight to the link itself.
+    fn from_parts(name: String, path: PathBuf, force_symlink_meta: Option<()>) -> Self {
         // Follow symlinks like Finder does; fall back to the link itself if
         // the target is gone.
-        let meta = match entry.metadata() {
-            Ok(m) => Some(m),
-            Err(_) => fs::symlink_metadata(&path).ok(),
+        let meta = if force_symlink_meta.is_some() {
+            fs::symlink_metadata(&path).ok()
+        } else {
+            match fs::metadata(&path) {
+                Ok(m) => Some(m),
+                Err(_) => fs::symlink_metadata(&path).ok(),
+            }
         };
 
         let mode = meta
