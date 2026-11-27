@@ -1205,6 +1205,8 @@ impl Explorer {
                     .is_some_and(|e| e.kind == EntryKind::Directory);
                 let this_click = this.clone();
                 let this_menu = this.clone();
+                let this_press = this.clone();
+                let pressed_path = entries[index].path.clone();
                 let is_cut = cut_paths.contains(&entries[index].path);
                 let name_cell: AnyElement = match &rename {
                     Some((i, input)) if *i == index => div()
@@ -1241,8 +1243,19 @@ impl Explorer {
                     .when(!is_selected, |el| {
                         el.hover(move |s: StyleRefinement| s.bg(theme.hover))
                     })
-                    // Keep clicks on rows away from the empty-area handlers.
-                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    // Keep clicks on rows away from the empty-area handlers,
+                    // and end a rename of *another* entry the moment the
+                    // mouse goes down, without waiting for focus changes.
+                    .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                        cx.stop_propagation();
+                        this_press.update(cx, |this, cx| {
+                            let renaming_other =
+                                this.rename.as_ref().is_some_and(|r| r.path != pressed_path);
+                            if renaming_other {
+                                this.commit_rename_on_blur(cx);
+                            }
+                        });
+                    })
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         this_menu.update(cx, |this, cx| {
                             this.on_row_right_click(index, event, window, cx)
