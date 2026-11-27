@@ -25,6 +25,8 @@ pub struct Theme {
     pub cursor_ring: Rgba,
     /// Disabled toolbar buttons.
     pub disabled: Rgba,
+    /// Sidebar item for the directory currently shown.
+    pub sidebar_active: Rgba,
 }
 
 impl Theme {
@@ -43,6 +45,7 @@ impl Theme {
             hover: rgb(0xf0f0f2),
             cursor_ring: rgb(0x86868b),
             disabled: rgb(0xc7c7cc),
+            sidebar_active: rgb(0xe3e3e6),
         }
     }
 
@@ -58,9 +61,10 @@ impl Theme {
             danger: rgb(0xff453a),
             selection: rgb(0x0a84ff),
             on_selection: rgb(0xffffff),
-            hover: rgb(0xf0f0f2),
-            cursor_ring: rgb(0x86868b),
-            disabled: rgb(0xc7c7cc),
+            hover: rgb(0x333336),
+            cursor_ring: rgb(0x98989d),
+            disabled: rgb(0x58585c),
+            sidebar_active: rgb(0x3a3a3c),
         }
     }
 }

@@ -385,7 +385,8 @@ impl Explorer {
                 _ => {}
             }
         }
-        if cmd && shift && ks.key == "." {
+        // With Shift held, the period key reports as ">" on macOS layouts.
+        if cmd && shift && matches!(ks.key.as_str(), "." | ">") {
             return self.toggle_hidden(cx);
         }
         if cmd && !shift {
@@ -604,7 +605,11 @@ impl Explorer {
                 .items_center()
                 .rounded_md()
                 .text_color(t.text)
-                .bg(if is_current { t.hover } else { t.sidebar })
+                .bg(if is_current {
+                    t.sidebar_active
+                } else {
+                    t.sidebar
+                })
                 .cursor_pointer()
                 .hover(move |s: StyleRefinement| s.bg(t.hover))
                 .on_click(move |_e, _w, cx| {
