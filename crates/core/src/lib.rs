@@ -27,6 +27,8 @@ pub struct FileEntry {
     pub hidden: bool,
     /// `.app`, `.dmg`, `.png` … lower-cased, without the dot. Empty if none.
     pub extension: String,
+    /// Unix permission bits (`st_mode & 0o7777`). 0 when unknown.
+    pub mode: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,28 @@ impl FileEntry {
             _ => format_size(self.size),
         }
     }
+}
+
+/// Unix mode bits as `rwxr-xr-x`, like `ls -l`.
+pub fn permission_string(mode: u32) -> String {
+    let mut out = String::with_capacity(9);
+    for group in 0..3 {
+        let shift = 6 - group * 3;
+        let bits = (mode >> shift) & 0o7;
+        out.push(if bits & 4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 2 != 0 { 'w' } else { '-' });
+        let x = bits & 1 != 0;
+        // setuid / setgid / sticky: lowercase when x is also set, else upper.
+        const SPECIAL: [char; 3] = ['s', 's', 't'];
+        let special = mode & (0o4000 >> group) != 0;
+        out.push(match (x, special) {
+            (true, true) => SPECIAL[group as usize],
+            (false, true) => SPECIAL[group as usize].to_ascii_uppercase(),
+            (true, false) => 'x',
+            (false, false) => '-',
+        });
+    }
+    out
 }
 
 /// Binary (base-1024) size formatting, like Finder's default.
@@ -85,17 +109,57 @@ pub fn read_dir(dir: &Path, show_hidden: bool) -> Result<Vec<FileEntry>> {
     Ok(entries)
 }
 
-/// In-place Finder-style sort. Kept `pub` so the UI can re-sort cached lists
-/// without touching the disk.
+/// In-place Finder-style sort (by name, folders first). Kept `pub` so the
+/// UI can re-sort cached lists without touching the disk.
 pub fn sort_entries(entries: &mut [FileEntry]) {
+    sort_entries_by(entries, SortKey::Name, SortOrder::Ascending);
+}
+
+/// Which column the list is sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Size,
+    Kind,
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Ascending,
+    Descending,
+}
+
+/// Sort by `key`, like Finder: folders always come before files (in name
+/// order within the folder group); the order applies to files only. Ties fall
+/// back to a case-insensitive name comparison so the result is stable.
+pub fn sort_entries_by(entries: &mut [FileEntry], key: SortKey, order: SortOrder) {
     entries.sort_by(|a, b| {
         let dir_a = a.kind == EntryKind::Directory;
         let dir_b = b.kind == EntryKind::Directory;
-        dir_b
-            .cmp(&dir_a)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
+        if dir_a != dir_b {
+            return dir_b.cmp(&dir_a);
+        }
+        let cmp = match key {
+            // Folders sort by name for every key; files by the chosen column.
+            SortKey::Name => name_cmp(a, b),
+            SortKey::Size if !dir_a => a.size.cmp(&b.size).then_with(|| name_cmp(a, b)),
+            SortKey::Kind if !dir_a => a.extension.cmp(&b.extension).then_with(|| name_cmp(a, b)),
+            SortKey::Modified if !dir_a => a.modified.cmp(&b.modified).then_with(|| name_cmp(a, b)),
+            _ => name_cmp(a, b),
+        };
+        match order {
+            SortOrder::Ascending => cmp,
+            SortOrder::Descending => cmp.reverse(),
+        }
     });
+}
+
+fn name_cmp(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
+    a.name
+        .to_lowercase()
+        .cmp(&b.name.to_lowercase())
+        .then_with(|| a.name.cmp(&b.name))
 }
 
 impl FileEntry {
@@ -109,6 +173,21 @@ impl FileEntry {
             Ok(m) => Some(m),
             Err(_) => fs::symlink_metadata(&path).ok(),
         };
+
+        let mode = meta
+            .as_ref()
+            .map(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.permissions().mode() & 0o7777
+                }
+                #[cfg(not(unix))]
+                {
+                    0
+                }
+            })
+            .unwrap_or(0);
 
         let (kind, size, modified) = match meta {
             Some(m) => (
@@ -139,6 +218,7 @@ impl FileEntry {
             modified,
             hidden,
             extension,
+            mode,
         }
     }
 }
@@ -195,6 +275,65 @@ mod tests {
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(10 * 1024 * 1024), "10 MB");
         assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn permission_strings_like_ls() {
+        assert_eq!(permission_string(0o644), "rw-r--r--");
+        assert_eq!(permission_string(0o755), "rwxr-xr-x");
+        assert_eq!(permission_string(0o600), "rw-------");
+        assert_eq!(permission_string(0o4755), "rwsr-xr-x");
+        assert_eq!(permission_string(0o1644), "rw-r--r-T");
+        assert_eq!(permission_string(0o2644), "rw-r-Sr--");
+        assert_eq!(permission_string(0o1777), "rwxrwxrwt");
+        assert_eq!(permission_string(0), "---------");
+    }
+
+    fn entry(name: &str, size: u64, dir: bool, modified: Option<SystemTime>) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: if dir {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            size,
+            modified,
+            hidden: false,
+            extension: "bin".into(),
+            mode: 0o644,
+        }
+    }
+
+    #[test]
+    fn sort_by_size_keeps_folders_first_and_reverses_files() {
+        let mut v = vec![
+            entry("z", 1, false, None),
+            entry("A", 300, false, None),
+            entry("m", 0, true, None),
+            entry("b", 20, false, None),
+        ];
+        sort_entries_by(&mut v, SortKey::Size, SortOrder::Descending);
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["m", "A", "b", "z"]);
+        sort_entries_by(&mut v, SortKey::Size, SortOrder::Ascending);
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["m", "z", "b", "A"]);
+    }
+
+    #[test]
+    fn sort_by_modified_puts_unknown_last() {
+        let t = |secs: u64| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let mut v = vec![
+            entry("none", 0, false, None),
+            entry("old", 0, false, t(1)),
+            entry("new", 0, false, t(2)),
+        ];
+        sort_entries_by(&mut v, SortKey::Modified, SortOrder::Descending);
+        let names: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        // Newest first; an unknown date sorts as oldest either way.
+        assert_eq!(names, ["new", "old", "none"]);
     }
 
     #[test]

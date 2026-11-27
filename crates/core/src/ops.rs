@@ -210,6 +210,12 @@ fn remove_tree(path: &Path) -> Result<()> {
     .with_context(|| format!("removing {}", path.display()))
 }
 
+/// Number of entries directly inside `dir` (not recursive), including
+/// hidden ones. 0 if the directory cannot be read.
+pub fn count_items(dir: &Path) -> usize {
+    fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+}
+
 /// Move items to the macOS Trash. They stay recoverable from the Trash.
 pub fn trash_items(paths: &[PathBuf]) -> Result<TransferReport> {
     let mut report = TransferReport::default();

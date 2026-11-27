@@ -1,12 +1,14 @@
 //! The main Explorer view: state, async directory loading, navigation,
 //! selection, keyboard/mouse handling, and the three-pane layout.
 
-use std::{path::PathBuf, process::Command, rc::Rc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, process::Command, rc::Rc, time::Duration};
 
 use futures::channel::mpsc;
 use notify::Watcher as _;
 
-use explorer_core::{format_modified, ops, read_dir, EntryKind, FileEntry};
+use explorer_core::{
+    format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
+};
 use gpui::{
     div, list, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle,
     KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Render,
@@ -135,6 +137,11 @@ pub struct Explorer {
     /// Paths to select once the next (re)load lands: created, renamed or
     /// pasted items, so the user sees exactly what their action produced.
     pending_select: Vec<PathBuf>,
+    /// Column sort: folders stay first regardless; the key applies to files.
+    sort: (SortKey, SortOrder),
+    /// Cached entry counts for folders shown in the inspector. `None` means
+    /// a count is in flight so we don't launch one per frame.
+    item_counts: HashMap<PathBuf, Option<usize>>,
 }
 
 impl Explorer {
@@ -172,6 +179,8 @@ impl Explorer {
             notice: None,
             notice_task: None,
             pending_select: Vec::new(),
+            sort: (SortKey::Name, SortOrder::Ascending),
+            item_counts: HashMap::new(),
         };
         this.load_dir(start, cx);
         this
@@ -265,6 +274,7 @@ impl Explorer {
             Ok(entries) => {
                 let len = entries.len();
                 self.entries = Rc::new(entries);
+                self.sort_entries_in_place();
                 self.load_state = LoadState::Idle;
                 self.list_state
                     .reset_with_uniform_height(len, px(ROW_HEIGHT));
@@ -278,6 +288,48 @@ impl Explorer {
             }
         }
         self.selection.clear();
+        cx.notify();
+    }
+
+    // ---- sorting ----------------------------------------------------------
+
+    /// Re-apply the current sort to the entries in memory.
+    fn sort_entries_in_place(&mut self) {
+        let (key, order) = self.sort;
+        let mut entries = (*self.entries).clone();
+        sort_entries_by(&mut entries, key, order);
+        self.entries = Rc::new(entries);
+    }
+
+    /// Clicking a header: same column flips the order, another column starts
+    /// ascending. The selection follows the items, not the row positions.
+    fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.sort = if self.sort.0 == key {
+            let order = match self.sort.1 {
+                SortOrder::Ascending => SortOrder::Descending,
+                SortOrder::Descending => SortOrder::Ascending,
+            };
+            (key, order)
+        } else {
+            (key, SortOrder::Ascending)
+        };
+        let selected: Vec<PathBuf> = self.selected_paths();
+        let cursor = self
+            .selection
+            .cursor()
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.path.clone());
+        self.sort_entries_in_place();
+        self.selection.clear();
+        for path in selected {
+            if let Some(i) = self.entries.iter().position(|e| e.path == path) {
+                self.selection.insert(i);
+            }
+        }
+        if let Some(i) = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p)) {
+            self.selection.set_cursor(i);
+            self.reveal_cursor();
+        }
         cx.notify();
     }
 
@@ -753,6 +805,7 @@ impl Explorer {
                 let Ok(entries) = result else { return };
                 let len = entries.len();
                 this.entries = Rc::new(entries);
+                this.sort_entries_in_place();
                 if !this.apply_pending_selection(len) {
                     this.selection.clear();
                     if let Some(i) =
@@ -986,7 +1039,7 @@ impl Render for Explorer {
                     .flex_row()
                     .child(self.render_sidebar(&theme, cx))
                     .child(self.render_content(&theme, cx))
-                    .child(self.render_inspector(&theme)),
+                    .child(self.render_inspector(&theme, cx)),
             )
             .child(self.render_status_bar(&theme))
             .children(menu_layer)
@@ -1286,7 +1339,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .bg(t.background)
-            .child(self.render_table_header(t))
+            .child(self.render_table_header(t, cx))
             .child(
                 div()
                     .id("content-body")
@@ -1314,7 +1367,38 @@ impl Explorer {
             )
     }
 
-    fn render_table_header(&self, t: &Theme) -> impl IntoElement {
+    fn render_table_header(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let (key, order) = self.sort;
+        let arrow = match order {
+            SortOrder::Ascending => "↑",
+            SortOrder::Descending => "↓",
+        };
+        let column = |id: &'static str,
+                      label: &'static str,
+                      col_key: SortKey,
+                      width: Option<Pixels>,
+                      right: bool| {
+            let this = this.clone();
+            let active = key == col_key;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .h(px(20.0))
+                .rounded_sm()
+                .when(width.is_some(), |el| el.w(width.unwrap()))
+                .when(right, |el| el.justify_end())
+                .cursor_pointer()
+                .text_color(if active { t.text } else { t.secondary_text })
+                .hover(move |s: StyleRefinement| s.bg(t.hover))
+                .on_click(move |_e, _w, cx| this.update(cx, |this, cx| this.set_sort(col_key, cx)))
+                .child(label)
+                .when(active, |el| el.child(arrow))
+        };
+
         div()
             .h(px(26.0))
             .flex_shrink_0()
@@ -1323,16 +1407,61 @@ impl Explorer {
             .px_3()
             .gap_3()
             .text_xs()
-            .text_color(t.secondary_text)
             .border_b_1()
             .border_color(t.border)
-            .child(div().flex_1().pl(px(14.0)).child("Name"))
-            .child(div().w(px(COL_SIZE)).text_right().child("Size"))
-            .child(div().w(px(COL_KIND)).child("Kind"))
-            .child(div().w(px(COL_MODIFIED)).child("Date Modified"))
+            .child(
+                div()
+                    .flex_1()
+                    .child(column("col-name", "Name", SortKey::Name, None, false)),
+            )
+            .child(column(
+                "col-size",
+                "Size",
+                SortKey::Size,
+                Some(px(COL_SIZE)),
+                true,
+            ))
+            .child(column(
+                "col-kind",
+                "Kind",
+                SortKey::Kind,
+                Some(px(COL_KIND)),
+                false,
+            ))
+            .child(column(
+                "col-modified",
+                "Date Modified",
+                SortKey::Modified,
+                Some(px(COL_MODIFIED)),
+                false,
+            ))
     }
 
-    fn render_inspector(&self, t: &Theme) -> impl IntoElement {
+    fn render_inspector(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        // Kick off a background count for a selected folder if we don't have one.
+        if let Some(e) = self
+            .selection
+            .single()
+            .and_then(|i| self.entries.get(i))
+            .filter(|e| e.kind == EntryKind::Directory)
+        {
+            let path = e.path.clone();
+            if !self.item_counts.contains_key(&path) {
+                self.item_counts.insert(path.clone(), None);
+                let path_clone = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let count = cx
+                        .background_spawn(async move { ops::count_items(&path_clone) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.item_counts.insert(path, Some(count));
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
         let selected = self.selected_entries();
 
         let body: AnyElement = match self.selection.single() {
@@ -1355,8 +1484,27 @@ impl Explorer {
                             .child(SharedString::from(e.name.clone())),
                     )
                     .child(meta_row("Kind", kind_label(e), t))
-                    .child(meta_row("Size", e.human_size(), t))
+                    .child(if e.kind == EntryKind::Directory {
+                        let count = self
+                            .item_counts
+                            .get(&e.path)
+                            .and_then(|c| *c)
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "…".to_string());
+                        meta_row("Items", count, t)
+                    } else {
+                        meta_row("Size", e.human_size(), t)
+                    })
                     .child(meta_row("Modified", format_modified(e.modified), t))
+                    .child(meta_row(
+                        "Permissions",
+                        format!(
+                            "{} ({:o})",
+                            explorer_core::permission_string(e.mode),
+                            e.mode & 0o777
+                        ),
+                        t,
+                    ))
                     .child(meta_row(
                         "Location",
                         self.current_dir.display().to_string(),

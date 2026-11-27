@@ -69,6 +69,14 @@ impl Selection {
         self.anchor = Some(index);
     }
 
+    /// Move the cursor to `index` and make it the range anchor, ensuring it
+    /// is selected. Does not disturb other selected rows.
+    pub fn set_cursor(&mut self, index: usize) {
+        self.selected.insert(index);
+        self.cursor = Some(index);
+        self.anchor = Some(index);
+    }
+
     /// Make sure `index` is selected, without toggling anything else.
     /// Used when restoring a selection after the list changes.
     pub fn insert(&mut self, index: usize) {
@@ -272,6 +280,17 @@ mod tests {
         s.clear();
         assert!(s.is_empty());
         assert_eq!(s.cursor(), None);
+    }
+
+    #[test]
+    fn set_cursor_keeps_other_selection() {
+        let mut s = Selection::default();
+        s.select_only(0);
+        s.set_cursor(2);
+        assert_eq!(sel(&s), [0, 2]);
+        assert_eq!(s.cursor(), Some(2));
+        s.set_cursor(2);
+        assert_eq!(sel(&s), [0, 2]);
     }
 
     #[test]
