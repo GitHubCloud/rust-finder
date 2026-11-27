@@ -69,6 +69,12 @@ impl Selection {
         self.anchor = Some(index);
     }
 
+    /// Make sure `index` is selected, without toggling anything else.
+    /// Used when restoring a selection after the list changes.
+    pub fn insert(&mut self, index: usize) {
+        self.selected.insert(index);
+    }
+
     /// Handle a mouse click on `index`.
     pub fn click(&mut self, index: usize, mods: SelectModifiers, len: usize) {
         if index >= len {
@@ -266,6 +272,16 @@ mod tests {
         s.clear();
         assert!(s.is_empty());
         assert_eq!(s.cursor(), None);
+    }
+
+    #[test]
+    fn insert_is_idempotent() {
+        let mut s = Selection::default();
+        s.select_only(1);
+        s.insert(1);
+        s.insert(3);
+        s.insert(3);
+        assert_eq!(sel(&s), [1, 3]);
     }
 
     #[test]

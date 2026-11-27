@@ -135,8 +135,6 @@ pub struct Explorer {
     /// Paths to select once the next (re)load lands: created, renamed or
     /// pasted items, so the user sees exactly what their action produced.
     pending_select: Vec<PathBuf>,
-    /// Listener for the list regaining focus (ends an inline rename).
-    focus_sub: Option<Subscription>,
 }
 
 impl Explorer {
@@ -174,7 +172,6 @@ impl Explorer {
             notice: None,
             notice_task: None,
             pending_select: Vec::new(),
-            focus_sub: None,
         };
         this.load_dir(start, cx);
         this
@@ -377,6 +374,26 @@ impl Explorer {
         }
     }
 
+    /// Turn a transfer report into a user-facing message. If nothing at all
+    /// succeeded this is an error carrying the first reason, so the status
+    /// bar never claims success for an operation that did nothing.
+    fn outcome(
+        success: impl Into<String>,
+        nothing_done: &'static str,
+        report: ops::TransferReport,
+    ) -> anyhow::Result<(String, Vec<PathBuf>)> {
+        if report.created.is_empty() {
+            if let Some((path, reason)) = report.skipped.first() {
+                anyhow::bail!("{nothing_done} “{}”: {reason}", path.display());
+            }
+            anyhow::bail!("{nothing_done}: nothing to do");
+        }
+        Ok((
+            format!("{}{}", success.into(), Self::skipped_suffix(&report)),
+            report.created,
+        ))
+    }
+
     fn copy_selected(&mut self, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
         if paths.is_empty() {
@@ -413,12 +430,19 @@ impl Explorer {
         let dest = self.current_dir.clone();
         let n = clip.paths.len();
         self.perform_op(cx, move || {
-            let (verb, report) = match clip.op {
-                ClipOp::Copy => ("Pasted", ops::copy_items(&clip.paths, &dest)?),
-                ClipOp::Cut => ("Moved", ops::move_items(&clip.paths, &dest)?),
+            let (verb, failed, report) = match clip.op {
+                ClipOp::Copy => (
+                    "Pasted",
+                    "Couldn't paste",
+                    ops::copy_items(&clip.paths, &dest)?,
+                ),
+                ClipOp::Cut => (
+                    "Moved",
+                    "Couldn't move",
+                    ops::move_items(&clip.paths, &dest)?,
+                ),
             };
-            let msg = format!("{verb} {}{}", Self::items(n), Self::skipped_suffix(&report));
-            Ok((msg, report.created))
+            Self::outcome(format!("{verb} {}", Self::items(n)), failed, report)
         });
     }
 
@@ -429,12 +453,11 @@ impl Explorer {
         }
         self.perform_op(cx, move || {
             let report = ops::trash_items(&paths)?;
-            let msg = format!(
-                "Moved {} to the Trash{}",
-                Self::items(paths.len()),
-                Self::skipped_suffix(&report)
-            );
-            Ok((msg, Vec::new()))
+            Self::outcome(
+                format!("Moved {} to the Trash", Self::items(paths.len())),
+                "Couldn't move to the Trash",
+                report,
+            )
         });
     }
 
@@ -454,12 +477,11 @@ impl Explorer {
         let n = paths.len();
         self.perform_op(cx, move || {
             let report = ops::duplicate_items(&paths)?;
-            let msg = format!(
-                "Duplicated {}{}",
-                Self::items(n),
-                Self::skipped_suffix(&report)
-            );
-            Ok((msg, report.created))
+            Self::outcome(
+                format!("Duplicated {}", Self::items(n)),
+                "Couldn't duplicate",
+                report,
+            )
         });
     }
 
@@ -618,6 +640,9 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Like Finder: right-clicking empty space drops the selection so the
+        // menu clearly applies to the folder, not to the old selection.
+        self.selection.clear();
         self.open_menu(event.position, false, window, cx);
     }
 
@@ -734,14 +759,7 @@ impl Explorer {
                     }
                     for path in selected_paths {
                         if let Some(i) = this.entries.iter().position(|e| e.path == path) {
-                            this.selection.click(
-                                i,
-                                SelectModifiers {
-                                    toggle: true,
-                                    extend: false,
-                                },
-                                len,
-                            );
+                            this.selection.insert(i);
                         }
                     }
                 }
@@ -935,14 +953,13 @@ impl Render for Explorer {
         let focus_handle = self.focus_handle.clone();
         let focus_handle_for_click = focus_handle.clone();
         let this_for_focus = cx.entity();
-        if self.focus_sub.is_none() {
-            let handle = focus_handle.clone();
-            self.focus_sub = Some(window.on_focus_in(&handle, cx, move |_w, cx| {
-                // Focus came back to the list from the rename field: keep
-                // whatever was typed.
+        // Focus listeners are per-frame: register on every render, the way
+        // Zed does. Ends an inline rename when the list regains focus.
+        window
+            .on_focus_in(&focus_handle, cx, move |_w, cx| {
                 this_for_focus.update(cx, |this, cx| this.commit_rename_on_focus_change(cx));
-            }));
-        }
+            })
+            .detach();
         let menu_layer: Option<AnyElement> = self.menu.clone().map(|menu| {
             self.render_menu(menu, &theme, window, cx)
                 .into_any_element()
