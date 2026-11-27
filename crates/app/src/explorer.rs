@@ -1,7 +1,10 @@
 //! The main Explorer view: state, async directory loading, navigation,
 //! selection, keyboard/mouse handling, and the three-pane layout.
 
-use std::{path::PathBuf, process::Command, rc::Rc};
+use std::{path::PathBuf, process::Command, rc::Rc, time::Duration};
+
+use futures::channel::mpsc;
+use notify::Watcher as _;
 
 use explorer_core::{format_modified, read_dir, EntryKind, FileEntry};
 use gpui::{
@@ -51,11 +54,19 @@ pub struct Explorer {
     /// Sidebar shortcuts: label -> path. Only folders that exist are shown.
     favorites: Vec<(String, PathBuf)>,
     home: PathBuf,
+    /// Watches `current_dir` so external changes show up without a manual
+    /// reload. Recreated on every successful load.
+    watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl Explorer {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        // Test hook / power-user override for the directory shown at launch.
+        let start = std::env::var_os("EXPLORER_START_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| home.clone());
         let favorites = FAVORITES
             .iter()
             .filter_map(|name| {
@@ -72,12 +83,13 @@ impl Explorer {
             show_hidden: false,
             selection: Selection::default(),
             list_state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)),
-            history: History::new(home.clone()),
+            history: History::new(start.clone()),
             focus_handle: cx.focus_handle(),
             favorites,
             home,
+            watcher: None,
         };
-        this.load_dir(this.home.clone(), cx);
+        this.load_dir(start, cx);
         this
     }
 
@@ -169,6 +181,7 @@ impl Explorer {
                 self.load_state = LoadState::Idle;
                 self.list_state
                     .reset_with_uniform_height(len, px(ROW_HEIGHT));
+                self.watch_current_dir(cx);
             }
             Err(err) => {
                 self.entries = Rc::new(Vec::new());
@@ -178,6 +191,118 @@ impl Explorer {
         }
         self.selection.clear();
         cx.notify();
+    }
+
+    // ---- external changes -------------------------------------------------
+
+    /// Watch `current_dir` and reload it when something inside changes.
+    ///
+    /// notify delivers events on its own thread; events are forwarded through
+    /// a channel to a foreground task that debounces (150 ms) and reloads.
+    /// Dropping the watcher closes the channel, which ends the task, so
+    /// switching directories never leaves stale tasks behind.
+    fn watch_current_dir(&mut self, cx: &mut Context<Self>) {
+        self.watcher = None;
+        let dir = self.current_dir.clone();
+        let (tx, mut rx) = mpsc::unbounded::<()>();
+
+        let mut watcher = match notify::recommended_watcher(move |res: Result<notify::Event, _>| {
+            // Ignore notify's own bookkeeping events.
+            if let Ok(ev) = res {
+                if !matches!(ev.kind, notify::EventKind::Other) {
+                    let _ = tx.unbounded_send(());
+                }
+            }
+        }) {
+            Ok(w) => w,
+            Err(err) => {
+                log::debug!("file watcher unavailable: {err}");
+                return;
+            }
+        };
+        if watcher
+            .watch(&dir, notify::RecursiveMode::NonRecursive)
+            .is_err()
+        {
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Wait for the first event; `Err` means the sender is gone.
+                if rx.recv().await.is_err() {
+                    return;
+                }
+                // Debounce: collapse a burst of events into one reload.
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                while rx.try_recv().is_ok() {}
+                this.update(cx, |this, cx| this.reload(cx)).ok();
+            }
+        })
+        .detach();
+
+        self.watcher = Some(watcher);
+    }
+
+    /// Re-read `current_dir` quietly (no "Loading" state), restoring the
+    /// cursor and selection for entries that still exist.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let selected_paths: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        let cursor_name = self
+            .selection
+            .cursor()
+            .and_then(|i| self.entries.get(i))
+            .map(|e| e.name.clone());
+        let scroll_top = self.list_state.logical_scroll_top();
+
+        let dir = self.current_dir.clone();
+        self.load_generation += 1;
+        let generation = self.load_generation;
+        let show_hidden = self.show_hidden;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { read_dir(&dir, show_hidden) })
+                .await;
+            this.update(cx, |this, cx| {
+                if generation != this.load_generation {
+                    return;
+                }
+                let Ok(entries) = result else { return };
+                let len = entries.len();
+                this.entries = Rc::new(entries);
+                this.selection.clear();
+                if let Some(i) =
+                    cursor_name.and_then(|n| this.entries.iter().position(|e| e.name == n))
+                {
+                    this.selection.click(i, SelectModifiers::default(), len);
+                }
+                for path in selected_paths {
+                    if let Some(i) = this.entries.iter().position(|e| e.path == path) {
+                        this.selection.click(
+                            i,
+                            SelectModifiers {
+                                toggle: true,
+                                extend: false,
+                            },
+                            len,
+                        );
+                    }
+                }
+                this.list_state
+                    .reset_with_uniform_height(len, px(ROW_HEIGHT));
+                this.list_state.scroll_to(scroll_top);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn toggle_hidden(&mut self, cx: &mut Context<Self>) {

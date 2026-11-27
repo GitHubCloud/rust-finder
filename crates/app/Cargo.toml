@@ -14,3 +14,6 @@ explorer-core = { path = "../core" }
 gpui.workspace = true
 gpui_platform.workspace = true
 anyhow.workspace = true
+futures.workspace = true
+log.workspace = true
+notify.workspace = true

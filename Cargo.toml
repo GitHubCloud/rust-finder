@@ -12,6 +12,9 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "b47d9288336ac4a37
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "b47d9288336ac4a37d6365ca753ada32dde2b618", features = ["font-kit", "runtime_shaders"] }
 anyhow = "1"
 chrono = "0.4"
+futures = "0.3"
+log = "0.4"
+notify = "8"
 
 [profile.dev]
 opt-level = 1
