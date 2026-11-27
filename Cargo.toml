@@ -17,6 +17,7 @@ log = "0.4"
 notify = "8"
 trash = "5"
 unicode-segmentation = "1"
+fuzzy-matcher = "0.3"
 
 [profile.dev]
 opt-level = 1

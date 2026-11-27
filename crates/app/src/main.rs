@@ -29,7 +29,7 @@ fn run() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(Explorer::new),
+            |window, cx| cx.new(|cx| Explorer::new(window, cx)),
         )
         .expect("failed to open window");
         cx.activate(true);

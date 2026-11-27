@@ -27,6 +27,8 @@ pub enum TextInputEvent {
     /// The field lost focus (the user clicked elsewhere / switched app).
     /// The owner decides whether that means "keep" or "discard".
     Blur,
+    /// The text changed (typing, paste, cut, clear).
+    Changed(String),
 }
 
 pub struct TextInput {
@@ -37,6 +39,9 @@ pub struct TextInput {
     selection_reversed: bool,
     /// Range of in-progress IME composition text.
     marked_range: Option<Range<usize>>,
+    /// Set by [`clear`](Self::clear): tell the platform input handler its
+    /// text changed, from the next render where we have a window.
+    needs_sync: bool,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
 }
@@ -52,6 +57,7 @@ impl TextInput {
             selected_range: select,
             selection_reversed: false,
             marked_range: None,
+            needs_sync: false,
             last_layout: None,
             last_bounds: None,
         }
@@ -59,6 +65,19 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// Replace the whole text and drop the selection. Used to clear a search
+    /// box programmatically. The platform input handler is re-synced on the
+    /// next render (it needs the window).
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.content.clear();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.needs_sync = true;
+        cx.emit(TextInputEvent::Changed(String::new()));
+        cx.notify();
     }
 
     fn cursor_offset(&self) -> usize {
@@ -349,6 +368,7 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(TextInputEvent::Changed(self.content.clone()));
         cx.notify();
     }
 
@@ -577,6 +597,10 @@ impl Render for TextInput {
         let theme = theme::current(cx);
         // Focus listeners are per-frame: register on every render, the way
         // Zed does. Report focus loss so the owner can finish the edit.
+        if self.needs_sync {
+            self.needs_sync = false;
+            window.notify_text_input_changed(&self.focus_handle);
+        }
         let handle = self.focus_handle.clone();
         let this = cx.entity();
         window

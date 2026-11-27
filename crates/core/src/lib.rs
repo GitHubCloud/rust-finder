@@ -12,6 +12,7 @@ use std::{
 use anyhow::{bail, Context as _, Result};
 
 pub mod ops;
+pub mod search;
 
 /// One row in the file list.
 ///
@@ -163,7 +164,7 @@ fn name_cmp(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
 }
 
 impl FileEntry {
-    fn from_dir_entry(entry: &fs::DirEntry) -> Self {
+    pub(crate) fn from_dir_entry(entry: &fs::DirEntry) -> Self {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
 

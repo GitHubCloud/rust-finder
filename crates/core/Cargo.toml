@@ -9,3 +9,4 @@ license.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 trash.workspace = true
+fuzzy-matcher.workspace = true

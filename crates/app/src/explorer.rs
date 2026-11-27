@@ -6,6 +6,7 @@ use std::{collections::HashMap, path::PathBuf, process::Command, rc::Rc, time::D
 use futures::channel::mpsc;
 use notify::Watcher as _;
 
+use explorer_core::search::{self, SearchHit};
 use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
 };
@@ -26,6 +27,8 @@ use crate::{
 const MENU_WIDTH: f32 = 210.0;
 /// How long a status-bar notice stays visible.
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
+/// Pause after the last keystroke before a search runs.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Row height of the file list.
 const ROW_HEIGHT: f32 = 28.0;
@@ -142,10 +145,21 @@ pub struct Explorer {
     /// Cached entry counts for folders shown in the inspector. `None` means
     /// a count is in flight so we don't launch one per frame.
     item_counts: HashMap<PathBuf, Option<usize>>,
+
+    // ---- search ----
+    search_input: Entity<TextInput>,
+    _search_sub: Subscription,
+    /// Current query (trimmed); `None` means the list shows the directory.
+    search_query: Option<String>,
+    /// Hits for `search_query`, parallel to `entries` while searching.
+    search_hits: Option<Rc<Vec<SearchHit>>>,
+    search_generation: u64,
+    /// Pending debounce timer for the search.
+    search_task: Option<Task<()>>,
 }
 
 impl Explorer {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         // Test hook / power-user override for the directory shown at launch.
         let start = std::env::var_os("EXPLORER_START_DIR")
@@ -159,6 +173,23 @@ impl Explorer {
                 path.is_dir().then(|| (name.to_string(), path))
             })
             .collect();
+
+        let search_input = cx.new(|cx| TextInput::new("", 0..0, cx));
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(text) => this.on_search_changed(text.clone(), cx),
+                TextInputEvent::Commit(_) | TextInputEvent::Cancel => {
+                    if matches!(event, TextInputEvent::Cancel) {
+                        input.update(cx, |input, cx| input.clear(cx));
+                    }
+                    // Back to the list so arrows act on the results.
+                    this.focus_handle.focus(window, cx);
+                }
+                TextInputEvent::Blur => {}
+            },
+        );
 
         let mut this = Self {
             current_dir: home.clone(),
@@ -181,9 +212,76 @@ impl Explorer {
             pending_select: Vec::new(),
             sort: (SortKey::Name, SortOrder::Ascending),
             item_counts: HashMap::new(),
+            search_input,
+            _search_sub: search_sub,
+            search_query: None,
+            search_hits: None,
+            search_generation: 0,
+            search_task: None,
         };
         this.load_dir(start, cx);
         this
+    }
+
+    // ---- search -----------------------------------------------------------
+
+    fn is_searching(&self) -> bool {
+        self.search_query.is_some()
+    }
+
+    /// Search box text changed: debounce, then search the current folder
+    /// recursively. An empty query puts the directory listing back.
+    fn on_search_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let query = text.trim().to_string();
+        self.search_query = (!query.is_empty()).then_some(query);
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            this.update(cx, |this, cx| this.run_search(generation, cx))
+                .ok();
+        }));
+    }
+
+    fn run_search(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some(query) = self.search_query.clone() else {
+            self.search_hits = None;
+            self.reload(cx);
+            return;
+        };
+        let root = self.current_dir.clone();
+        let opts = explorer_core::search::SearchOptions {
+            include_hidden: self.show_hidden,
+            ..Default::default()
+        };
+        self.load_generation += 1;
+        self.selection.clear();
+        self.rename = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let hits = cx
+                .background_spawn(async move { search::search(&root, &query, opts) })
+                .await;
+            this.update(cx, |this, cx| {
+                if generation != this.search_generation || !this.is_searching() {
+                    return;
+                }
+                let len = hits.len();
+                this.entries = Rc::new(hits.iter().map(|h| h.entry.clone()).collect());
+                this.search_hits = Some(Rc::new(hits));
+                this.load_state = LoadState::Idle;
+                this.list_state
+                    .reset_with_uniform_height(len, px(ROW_HEIGHT));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search_input.read(cx).focus_handle.clone();
+        handle.focus(window, cx);
     }
 
     // ---- navigation -------------------------------------------------------
@@ -247,6 +345,12 @@ impl Explorer {
         self.rename = None;
         self.menu = None;
         self.pending_select.clear();
+        if self.is_searching() || self.search_hits.is_some() {
+            self.search_hits = None;
+            self.search_query = None;
+            self.search_generation += 1;
+            self.search_input.update(cx, |input, cx| input.clear(cx));
+        }
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -560,6 +664,7 @@ impl Explorer {
             |this, _input, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Commit(text) => this.commit_rename(text.clone(), window, cx),
                 TextInputEvent::Cancel => this.cancel_rename(window, cx),
+                TextInputEvent::Changed(_) => {}
                 // Focus moved elsewhere (another row, the sidebar, another
                 // app): keep what was typed, like Finder.
                 TextInputEvent::Blur => this.commit_rename_on_blur(cx),
@@ -777,6 +882,12 @@ impl Explorer {
     /// Re-read `current_dir` quietly (no "Loading" state), restoring the
     /// cursor and selection for entries that still exist.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.is_searching() {
+            self.search_generation += 1;
+            let generation = self.search_generation;
+            self.run_search(generation, cx);
+            return;
+        }
         let selected_paths: Vec<PathBuf> = self
             .selected_entries()
             .into_iter()
@@ -915,6 +1026,7 @@ impl Explorer {
                 ("up", false) => return self.go_up(cx),
                 ("down", false) => return self.open_selected(cx),
                 ("o", false) => return self.open_selected(cx),
+                ("f", _) => return self.focus_search(window, cx),
                 ("a", false) => return self.select_all(cx),
                 ("[", false) => return self.go_back(cx),
                 ("]", false) => return self.go_forward(cx),
@@ -964,6 +1076,11 @@ impl Explorer {
         match &self.load_state {
             LoadState::Loading => "Loading…".to_string(),
             LoadState::Failed(_) => "Unable to display this folder".to_string(),
+            LoadState::Idle if self.is_searching() => {
+                let n = self.entries.len();
+                let q = self.search_query.as_deref().unwrap_or("");
+                format!("{n} result{} for “{q}”", if n == 1 { "" } else { "s" })
+            }
             LoadState::Idle => {
                 let n = self.entries.len();
                 let s = self.selection.len();
@@ -1124,12 +1241,42 @@ impl Explorer {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_xs()
-                    .text_color(t.secondary_text)
-                    .child(if self.show_hidden {
-                        "hidden files shown"
+                    .id("search-box")
+                    .w(px(240.0))
+                    .h(px(26.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if self.is_searching() {
+                        t.accent
                     } else {
-                        ""
+                        t.border
+                    })
+                    .bg(t.background)
+                    .text_color(t.secondary_text)
+                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                        // Keep clicks on the box away from the empty-area
+                        // handlers; the field inside handles focus itself.
+                        cx.stop_propagation();
+                    })
+                    .child("🔍")
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .when(self.is_searching(), |el| {
+                        el.child(
+                            div()
+                                .id("search-clear")
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(t.secondary_text)
+                                .hover(move |s: StyleRefinement| s.bg(t.hover))
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.search_input.update(cx, |input, cx| input.clear(cx));
+                                }))
+                                .child("✕"),
+                        )
                     }),
             )
     }
@@ -1221,6 +1368,7 @@ impl Explorer {
                 .unwrap_or(usize::MAX);
             (index, r.input.clone())
         });
+        let search_hits = self.search_hits.clone();
         let cut_paths: Rc<Vec<PathBuf>> = Rc::new(
             self.clipboard
                 .as_ref()
@@ -1274,7 +1422,16 @@ impl Explorer {
                         .text_color(theme.text)
                         .child(input.clone())
                         .into_any_element(),
-                    _ => row_name(&entries[index], is_selected, is_cut, &theme),
+                    _ => row_name(
+                        &entries[index],
+                        search_hits
+                            .as_ref()
+                            .and_then(|hits| hits.get(index))
+                            .map(|h| h.display_path.as_str()),
+                        is_selected,
+                        is_cut,
+                        &theme,
+                    ),
                 };
                 div()
                     .id(ElementId::Integer(index as u64))
@@ -1707,8 +1864,16 @@ fn row_icon(is_dir: bool, is_selected: bool, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn row_name(e: &FileEntry, is_selected: bool, is_cut: bool, t: &Theme) -> AnyElement {
+fn row_name(
+    e: &FileEntry,
+    display_path: Option<&str>,
+    is_selected: bool,
+    is_cut: bool,
+    t: &Theme,
+) -> AnyElement {
     let color = if is_selected { t.on_selection } else { t.text };
+    // Search results show where the item lives, relative to the folder.
+    let label = display_path.unwrap_or(e.name.as_str()).to_string();
     div()
         .flex_1()
         .min_w_0()
@@ -1716,7 +1881,7 @@ fn row_name(e: &FileEntry, is_selected: bool, is_cut: bool, t: &Theme) -> AnyEle
         .text_color(color)
         // Items waiting to be moved elsewhere look dimmed, like Finder.
         .when(is_cut && !is_selected, |el| el.opacity(0.45))
-        .child(SharedString::from(e.name.clone()))
+        .child(SharedString::from(label))
         .into_any_element()
 }
 
