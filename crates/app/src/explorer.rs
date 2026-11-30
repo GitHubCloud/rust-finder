@@ -2532,6 +2532,10 @@ impl Explorer {
                     .border_color(t.border)
                     .shadow_lg()
                     .text_sm()
+                    // Presses inside the menu must not reach the overlay,
+                    // which would close the menu before the click completes.
+                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_e, _w, cx| cx.stop_propagation())
                     .children(items),
             )
     }
