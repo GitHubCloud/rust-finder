@@ -11,9 +11,10 @@ use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
 };
 use gpui::{
-    div, list, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, ElementId, Entity,
-    FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, SharedString, StyleRefinement, Subscription, Task, Window,
+    div, list, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, Div, ElementId,
+    Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle, KeyDownEvent,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
+    Stateful, StyleRefinement, Subscription, Task, Window,
 };
 
 use crate::{
@@ -40,6 +41,46 @@ const GRID_CELL_MAX: f32 = 180.0;
 enum ViewMode {
     List,
     Grid,
+}
+
+/// What is being dragged inside the app: the selected entries (or the one
+/// row the drag started on, if it was not selected).
+#[derive(Debug, Clone)]
+pub struct DragPayload {
+    pub paths: Vec<PathBuf>,
+}
+
+impl DragPayload {
+    fn label(&self) -> String {
+        match self.paths.as_slice() {
+            [one] => one
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "1 item".into()),
+            many => format!("{} items", many.len()),
+        }
+    }
+}
+
+/// The little label that follows the cursor during a drag.
+struct DragGhost {
+    label: SharedString,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::current(cx);
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(t.accent)
+            .text_color(t.on_selection)
+            .text_xs()
+            .shadow_md()
+            .opacity(0.92)
+            .child(self.label.clone())
+    }
 }
 
 /// Row height of the file list.
@@ -766,6 +807,59 @@ impl Explorer {
         cx.notify();
     }
 
+    // ---- drag & drop ------------------------------------------------------
+
+    /// Drop `paths` onto `target_dir`. Option held means copy; otherwise the
+    /// Finder rule: move within the same volume (falling back to copy).
+    fn drop_paths(
+        &mut self,
+        target_dir: PathBuf,
+        paths: Vec<PathBuf>,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sources: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| p.parent() != Some(target_dir.as_path()))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        let n = sources.len();
+        let target = target_dir.clone();
+        self.perform_op(cx, move || {
+            let (verb, failed, report) = if copy {
+                (
+                    "Copied",
+                    "Couldn't copy",
+                    ops::copy_items(&sources, &target)?,
+                )
+            } else {
+                (
+                    "Moved",
+                    "Couldn't move",
+                    ops::move_items(&sources, &target)?,
+                )
+            };
+            Self::outcome(
+                format!("{verb} {} to “{}”", Self::items(n), target.display()),
+                failed,
+                report,
+            )
+        });
+    }
+
+    fn handle_drop(
+        &mut self,
+        target_dir: PathBuf,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.drop_paths(target_dir, paths, window.modifiers().alt, cx);
+    }
+
     // ---- context menu -----------------------------------------------------
 
     fn open_menu(
@@ -1302,23 +1396,30 @@ impl Explorer {
             .child(div().w_2())
             .children(crumbs.into_iter().enumerate().map(|(i, (label, path))| {
                 let this = this.clone();
+                let (this_drop, path_drop) = (this.clone(), path.clone());
                 div()
                     .flex()
                     .items_center()
                     .gap_0p5()
                     .child(
-                        div()
-                            .id(ElementId::NamedInteger("crumb".into(), i as u64))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .text_color(if i == last { t.text } else { t.secondary_text })
-                            .cursor_pointer()
-                            .hover(move |s: StyleRefinement| s.bg(t.hover))
-                            .on_click(move |_e, _w, cx| {
-                                this.update(cx, |this, cx| this.navigate(path.clone(), cx));
-                            })
-                            .child(label),
+                        attach_drop_only(
+                            div(),
+                            ElementId::NamedInteger("crumb".into(), i as u64),
+                            path_drop,
+                            this_drop,
+                            t,
+                        )
+                        .id(ElementId::NamedInteger("crumb".into(), i as u64))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_color(if i == last { t.text } else { t.secondary_text })
+                        .cursor_pointer()
+                        .hover(move |s: StyleRefinement| s.bg(t.hover))
+                        .on_click(move |_e, _w, cx| {
+                            this.update(cx, |this, cx| this.navigate(path.clone(), cx));
+                        })
+                        .child(label),
                     )
                     .when(i < last, |el| {
                         el.child(div().text_color(t.secondary_text).child("›"))
@@ -1419,8 +1520,8 @@ impl Explorer {
         let this = cx.entity();
         let make_item = |id: SharedString, label: String, path: PathBuf, is_current: bool| {
             let this = this.clone();
-            div()
-                .id(id)
+            let (this_drop, path_drop) = (this.clone(), path.clone());
+            attach_drop_only(div(), id, path_drop, this_drop, t)
                 .px_2()
                 .h(px(26.0))
                 .flex()
@@ -1597,100 +1698,105 @@ impl Explorer {
                                     let this_menu = this_menu.clone();
                                     let this_press = this_press.clone();
                                     let pressed_path = entry.path.clone();
+                                    let (payload, drop_target) =
+                                        drag_for(index, &entries, &selection);
+                                    let this_drag = this_click.clone();
                                     Some(
-                                        div()
-                                            .id(ElementId::Integer(index as u64))
-                                            .w(px(cell_px))
-                                            .h(px(cell_px + 4.0))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .justify_start()
-                                            .gap_1()
-                                            .pt(px(8.0))
-                                            .px(px(4.0))
-                                            .rounded_md()
-                                            .bg(if is_selected {
-                                                theme.selection
-                                            } else {
-                                                theme.background
-                                            })
-                                            .when(is_cursor, |el| {
-                                                el.border_1().border_color(theme.cursor_ring)
-                                            })
-                                            .when(!is_selected, |el| {
-                                                el.hover(move |s: StyleRefinement| {
-                                                    s.bg(theme.hover)
+                                        attach_drag(
+                                            div(),
+                                            ElementId::Integer(index as u64),
+                                            payload,
+                                            drop_target,
+                                            this_drag,
+                                            &theme,
+                                        )
+                                        .w(px(cell_px))
+                                        .h(px(cell_px + 4.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_start()
+                                        .gap_1()
+                                        .pt(px(8.0))
+                                        .px(px(4.0))
+                                        .rounded_md()
+                                        .bg(if is_selected {
+                                            theme.selection
+                                        } else {
+                                            theme.background
+                                        })
+                                        .when(is_cursor, |el| {
+                                            el.border_1().border_color(theme.cursor_ring)
+                                        })
+                                        .when(!is_selected, |el| {
+                                            el.hover(move |s: StyleRefinement| s.bg(theme.hover))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                                            cx.stop_propagation();
+                                            this_press.update(cx, |this, cx| {
+                                                let renaming_other = this
+                                                    .rename
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.path != pressed_path);
+                                                if renaming_other {
+                                                    this.commit_rename_on_blur(cx);
+                                                }
+                                            });
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            move |event, window, cx| {
+                                                this_menu.update(cx, |this, cx| {
+                                                    this.on_row_right_click(
+                                                        index, event, window, cx,
+                                                    )
+                                                });
+                                            },
+                                        )
+                                        .on_click(move |event, window, cx| {
+                                            this_click.update(cx, |this, cx| {
+                                                this.on_row_click(index, event, window, cx)
+                                            });
+                                        })
+                                        .child(match renaming {
+                                            Some(input) => div()
+                                                .w_full()
+                                                .min_h(px(20.0))
+                                                .child(input)
+                                                .into_any_element(),
+                                            None => div()
+                                                .flex()
+                                                .justify_center()
+                                                .items_center()
+                                                .h(px(52.0))
+                                                .child(match icon {
+                                                    Some(image) => gpui::img(image)
+                                                        .size(px(48.0))
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .text_xs()
+                                                        .text_color(theme.secondary_text)
+                                                        .child("·")
+                                                        .into_any_element(),
                                                 })
-                                            })
-                                            .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
-                                                cx.stop_propagation();
-                                                this_press.update(cx, |this, cx| {
-                                                    let renaming_other = this
-                                                        .rename
-                                                        .as_ref()
-                                                        .is_some_and(|r| r.path != pressed_path);
-                                                    if renaming_other {
-                                                        this.commit_rename_on_blur(cx);
-                                                    }
-                                                });
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Right,
-                                                move |event, window, cx| {
-                                                    this_menu.update(cx, |this, cx| {
-                                                        this.on_row_right_click(
-                                                            index, event, window, cx,
-                                                        )
-                                                    });
-                                                },
-                                            )
-                                            .on_click(move |event, window, cx| {
-                                                this_click.update(cx, |this, cx| {
-                                                    this.on_row_click(index, event, window, cx)
-                                                });
-                                            })
-                                            .child(match renaming {
-                                                Some(input) => div()
-                                                    .w_full()
-                                                    .min_h(px(20.0))
-                                                    .child(input)
-                                                    .into_any_element(),
-                                                None => div()
-                                                    .flex()
-                                                    .justify_center()
-                                                    .items_center()
-                                                    .h(px(52.0))
-                                                    .child(match icon {
-                                                        Some(image) => gpui::img(image)
-                                                            .size(px(48.0))
-                                                            .into_any_element(),
-                                                        None => div()
-                                                            .text_xs()
-                                                            .text_color(theme.secondary_text)
-                                                            .child("·")
-                                                            .into_any_element(),
-                                                    })
-                                                    .into_any_element(),
-                                            })
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_xs()
-                                                    .text_center()
-                                                    .line_clamp(2)
-                                                    .overflow_hidden()
-                                                    .text_color(if is_selected {
-                                                        theme.on_selection
-                                                    } else {
-                                                        theme.text
-                                                    })
-                                                    .when(is_cut && !is_selected, |el| {
-                                                        el.opacity(0.45)
-                                                    })
-                                                    .child(SharedString::from(entry.name.clone())),
-                                            )
-                                            .into_any_element(),
+                                                .into_any_element(),
+                                        })
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .text_xs()
+                                                .text_center()
+                                                .line_clamp(2)
+                                                .overflow_hidden()
+                                                .text_color(if is_selected {
+                                                    theme.on_selection
+                                                } else {
+                                                    theme.text
+                                                })
+                                                .when(is_cut && !is_selected, |el| el.opacity(0.45))
+                                                .child(SharedString::from(entry.name.clone())),
+                                        )
+                                        .into_any_element(),
                                     )
                                 })
                                 .collect::<Vec<_>>();
@@ -1713,7 +1819,9 @@ impl Explorer {
                 let this_click = this.clone();
                 let this_menu = this.clone();
                 let this_press = this.clone();
+                let this_drag = this.clone();
                 let pressed_path = entries[index].path.clone();
+                let (payload, drop_target) = drag_for(index, &entries, &selection);
                 let is_cut = cut_paths.contains(&entries[index].path);
                 let name_cell: AnyElement = match &rename {
                     Some((i, input)) if *i == index => div()
@@ -1742,61 +1850,66 @@ impl Explorer {
                     ),
                 };
                 let is_renaming = matches!(&rename, Some((i, _)) if *i == index);
-                div()
-                    .id(ElementId::Integer(index as u64))
-                    // A row being renamed grows to fit the wrapped field.
-                    .when(is_renaming, |el| el.min_h(px(ROW_HEIGHT)))
-                    .when(!is_renaming, |el| el.h(px(ROW_HEIGHT)))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .gap_3()
-                    .rounded_sm()
-                    .bg(if is_selected {
-                        theme.selection
-                    } else {
-                        theme.background
-                    })
-                    .when(is_cursor, |el| {
-                        el.border_1().border_color(theme.cursor_ring)
-                    })
-                    .when(!is_selected, |el| {
-                        el.hover(move |s: StyleRefinement| s.bg(theme.hover))
-                    })
-                    // Keep clicks on rows away from the empty-area handlers,
-                    // and end a rename of *another* entry the moment the
-                    // mouse goes down, without waiting for focus changes.
-                    .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
-                        cx.stop_propagation();
-                        this_press.update(cx, |this, cx| {
-                            let renaming_other =
-                                this.rename.as_ref().is_some_and(|r| r.path != pressed_path);
-                            if renaming_other {
-                                this.commit_rename_on_blur(cx);
-                            }
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                        this_menu.update(cx, |this, cx| {
-                            this.on_row_right_click(index, event, window, cx)
-                        });
-                    })
-                    .on_click(move |event, window, cx| {
-                        this_click
-                            .update(cx, |this, cx| this.on_row_click(index, event, window, cx));
-                    })
-                    .child(row_icon(
-                        &entries[index],
-                        icons.get(&IconKey::for_entry(&entries[index]), ROW_ICON),
-                        is_selected,
-                        &theme,
-                    ))
-                    .child(name_cell)
-                    .child(row_size(&entries[index], is_selected, &theme))
-                    .child(row_kind(&entries[index], is_selected, &theme))
-                    .child(row_modified(&entries[index], is_selected, &theme))
-                    .into_any_element()
+                attach_drag(
+                    div(),
+                    ElementId::Integer(index as u64),
+                    payload,
+                    drop_target,
+                    this_drag,
+                    &theme,
+                )
+                // A row being renamed grows to fit the wrapped field.
+                .when(is_renaming, |el| el.min_h(px(ROW_HEIGHT)))
+                .when(!is_renaming, |el| el.h(px(ROW_HEIGHT)))
+                .w_full()
+                .flex()
+                .items_center()
+                .px_3()
+                .gap_3()
+                .rounded_sm()
+                .bg(if is_selected {
+                    theme.selection
+                } else {
+                    theme.background
+                })
+                .when(is_cursor, |el| {
+                    el.border_1().border_color(theme.cursor_ring)
+                })
+                .when(!is_selected, |el| {
+                    el.hover(move |s: StyleRefinement| s.bg(theme.hover))
+                })
+                // Keep clicks on rows away from the empty-area handlers,
+                // and end a rename of *another* entry the moment the
+                // mouse goes down, without waiting for focus changes.
+                .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                    cx.stop_propagation();
+                    this_press.update(cx, |this, cx| {
+                        let renaming_other =
+                            this.rename.as_ref().is_some_and(|r| r.path != pressed_path);
+                        if renaming_other {
+                            this.commit_rename_on_blur(cx);
+                        }
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    this_menu.update(cx, |this, cx| {
+                        this.on_row_right_click(index, event, window, cx)
+                    });
+                })
+                .on_click(move |event, window, cx| {
+                    this_click.update(cx, |this, cx| this.on_row_click(index, event, window, cx));
+                })
+                .child(row_icon(
+                    &entries[index],
+                    icons.get(&IconKey::for_entry(&entries[index]), ROW_ICON),
+                    is_selected,
+                    &theme,
+                ))
+                .child(name_cell)
+                .child(row_size(&entries[index], is_selected, &theme))
+                .child(row_kind(&entries[index], is_selected, &theme))
+                .child(row_modified(&entries[index], is_selected, &theme))
+                .into_any_element()
             })
             .flex_1()
             .into_any_element(),
@@ -1805,6 +1918,8 @@ impl Explorer {
         let this = cx.entity();
         let this_empty = this.clone();
         let this_empty_r = this.clone();
+        let this_body_drop = this.clone();
+        let body_drop_dir = self.current_dir.clone();
         div()
             .id("content")
             .flex_1()
@@ -1814,8 +1929,7 @@ impl Explorer {
             .bg(t.background)
             .when(!is_grid, |el| el.child(self.render_table_header(t, cx)))
             .child(
-                div()
-                    .id("content-body")
+                attach_drop_only(div(), "content-body", body_drop_dir, this_body_drop, t)
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -2184,6 +2298,118 @@ impl Explorer {
 }
 
 // ---- row pieces ---------------------------------------------------------------
+
+/// What a row/cell drags and whether it accepts drops: dragging a selected
+/// row drags the whole selection (Finder behaviour); only folders accept
+/// drops.
+fn drag_for(
+    index: usize,
+    entries: &[FileEntry],
+    selection: &Selection,
+) -> (DragPayload, Option<PathBuf>) {
+    let entry = &entries[index];
+    let paths = if selection.contains(index) {
+        selection
+            .selected()
+            .filter_map(|i| entries.get(i).map(|e| e.path.clone()))
+            .collect()
+    } else {
+        vec![entry.path.clone()]
+    };
+    let drop_target = (entry.kind == EntryKind::Directory).then(|| entry.path.clone());
+    (DragPayload { paths }, drop_target)
+}
+
+/// Make `el` draggable (with a ghost label and a native file payload for
+/// other apps) and, when `drop_target` is a folder, a highlighted drop zone
+/// for both internal drags and files dragged in from Finder.
+fn attach_drag(
+    el: Div,
+    id: impl Into<ElementId>,
+    payload: DragPayload,
+    drop_target: Option<PathBuf>,
+    this: Entity<Explorer>,
+    t: &Theme,
+) -> Stateful<Div> {
+    let el = el
+        .id(id)
+        .on_drag(payload.clone(), |p: &DragPayload, _origin, _window, cx| {
+            cx.new(|_| DragGhost {
+                label: SharedString::from(p.label()),
+            })
+        })
+        .external_drag_payload(|p: &DragPayload, _window, _cx| {
+            Some(ExternalDragPayload::Files(FileDragPaths::new(
+                p.paths.iter().cloned().map(|path| {
+                    let is_dir = path.is_dir();
+                    (path, is_dir)
+                }),
+            )))
+        });
+    let Some(target) = drop_target else { return el };
+    let target_external = target.clone();
+    let this_internal = this.clone();
+    let this_external = this;
+    let (accent, border) = (t.accent, t.border);
+    el.drag_over::<DragPayload>(move |s, _dragged, _w, _cx| {
+        s.bg(border).border_1().border_color(accent)
+    })
+    .drag_over::<ExternalPaths>(move |s, _dragged, _w, _cx| {
+        s.bg(border).border_1().border_color(accent)
+    })
+    .on_drop(move |dragged: &DragPayload, window, cx| {
+        this_internal.update(cx, |this, cx| {
+            this.handle_drop(target.clone(), dragged.paths.clone(), window, cx)
+        })
+    })
+    .on_drop(move |external: &ExternalPaths, window, cx| {
+        this_external.update(cx, |this, cx| {
+            this.handle_drop(
+                target_external.clone(),
+                external.paths().to_vec(),
+                window,
+                cx,
+            )
+        })
+    })
+}
+
+/// Make `el` a highlighted drop zone for internal drags and Finder files,
+/// dropping into `target`.
+fn attach_drop_only(
+    el: Div,
+    id: impl Into<ElementId>,
+    target: PathBuf,
+    this: Entity<Explorer>,
+    t: &Theme,
+) -> Stateful<Div> {
+    let el = el.id(id);
+    let this_internal = this.clone();
+    let this_external = this;
+    let target_external = target.clone();
+    let (accent, border) = (t.accent, t.border);
+    el.drag_over::<DragPayload>(move |s, _dragged, _w, _cx| {
+        s.bg(border).border_1().border_color(accent)
+    })
+    .drag_over::<ExternalPaths>(move |s, _dragged, _w, _cx| {
+        s.bg(border).border_1().border_color(accent)
+    })
+    .on_drop(move |dragged: &DragPayload, window, cx| {
+        this_internal.update(cx, |this, cx| {
+            this.handle_drop(target.clone(), dragged.paths.clone(), window, cx)
+        })
+    })
+    .on_drop(move |external: &ExternalPaths, window, cx| {
+        this_external.update(cx, |this, cx| {
+            this.handle_drop(
+                target_external.clone(),
+                external.paths().to_vec(),
+                window,
+                cx,
+            )
+        })
+    })
+}
 
 /// On-screen size of a row icon. Icons are rendered at 2x for crispness.
 const ROW_ICON_SIZE: f32 = 16.0;
