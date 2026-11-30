@@ -1,9 +1,30 @@
-//! Minimal design-token theme. Light/dark follows the system appearance.
-//!
-//! Kept deliberately tiny for M1; tokens will grow into a proper palette
-//! (accent, danger, hover, etc.) as views get built out.
+//! Design tokens. Light/dark follows the system appearance and the accent
+//! colour follows the user's system accent (System Settings › Appearance),
+//! so selections match what Finder highlights with.
+
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use gpui::{rgb, App, Rgba, SharedString, WindowAppearance};
+
+/// System accent, refreshed at most once a second (NSColor is not free).
+static ACCENT: Mutex<Option<(Instant, Rgba)>> = Mutex::new(None);
+
+fn system_accent() -> Rgba {
+    let mut slot = ACCENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, color)) = *slot {
+        if at.elapsed() < Duration::from_secs(1) {
+            return color;
+        }
+    }
+    let color = explorer_platform::accent_color()
+        .map(|(r, g, b)| rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
+        .unwrap_or(rgb(0x0a84ff));
+    *slot = Some((Instant::now(), color));
+    color
+}
 
 #[derive(Clone)]
 pub struct Theme {
@@ -15,6 +36,7 @@ pub struct Theme {
     pub border: Rgba,
     pub text: Rgba,
     pub secondary_text: Rgba,
+    /// System accent colour.
     pub accent: Rgba,
     pub danger: Rgba,
     pub selection: Rgba,
@@ -34,7 +56,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    fn light() -> Self {
+    fn light(accent: Rgba) -> Self {
         Self {
             ui_font: ".SystemUIFont".into(),
             background: rgb(0xffffff),
@@ -42,21 +64,21 @@ impl Theme {
             border: rgb(0xe3e3e6),
             text: rgb(0x1d1d1f),
             secondary_text: rgb(0x86868b),
-            accent: rgb(0x0a84ff),
+            accent,
             danger: rgb(0xd70015),
-            selection: rgb(0x0a84ff),
+            selection: accent,
             on_selection: rgb(0xffffff),
             hover: rgb(0xf0f0f2),
             cursor_ring: rgb(0x86868b),
             disabled: rgb(0xc7c7cc),
             sidebar_active: rgb(0xe3e3e6),
             menu_bg: rgb(0xf7f7f9),
-            menu_hover: rgb(0x0a84ff),
+            menu_hover: accent,
             on_menu_hover: rgb(0xffffff),
         }
     }
 
-    fn dark() -> Self {
+    fn dark(accent: Rgba) -> Self {
         Self {
             ui_font: ".SystemUIFont".into(),
             background: rgb(0x1e1e20),
@@ -64,16 +86,16 @@ impl Theme {
             border: rgb(0x3a3a3c),
             text: rgb(0xf5f5f7),
             secondary_text: rgb(0x98989d),
-            accent: rgb(0x0a84ff),
+            accent,
             danger: rgb(0xff453a),
-            selection: rgb(0x0a84ff),
+            selection: accent,
             on_selection: rgb(0xffffff),
             hover: rgb(0x333336),
             cursor_ring: rgb(0x98989d),
             disabled: rgb(0x58585c),
             sidebar_active: rgb(0x3a3a3c),
             menu_bg: rgb(0x2f2f31),
-            menu_hover: rgb(0x0a84ff),
+            menu_hover: accent,
             on_menu_hover: rgb(0xffffff),
         }
     }
@@ -83,10 +105,11 @@ impl Theme {
 /// sites don't need to change when appearance observers are added.
 pub fn init(_cx: &mut App) {}
 
-/// Theme matching the current system appearance.
+/// Theme matching the current system appearance and accent colour.
 pub fn current(cx: &App) -> Theme {
+    let accent = system_accent();
     match cx.window_appearance() {
-        WindowAppearance::Dark => Theme::dark(),
-        _ => Theme::light(),
+        WindowAppearance::Dark => Theme::dark(accent),
+        _ => Theme::light(accent),
     }
 }

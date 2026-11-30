@@ -4,7 +4,8 @@ use std::path::Path;
 
 use objc2::AnyThread;
 use objc2_app_kit::{
-    NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage, NSWorkspace,
+    NSBitmapImageRep, NSColor, NSColorSpace, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage,
+    NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -51,8 +52,31 @@ fn render(image: &NSImage, size: u32) -> Option<Icon> {
     Some(Icon { size, rgba })
 }
 
+/// The system accent colour (what Finder highlights with), as sRGB bytes.
+pub fn accent_color() -> Option<(u8, u8, u8)> {
+    let color = NSColor::controlAccentColor();
+    let space = NSColorSpace::sRGBColorSpace();
+    let color = color.colorUsingColorSpace(&space)?;
+    let component = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some((
+        component(color.redComponent()),
+        component(color.greenComponent()),
+        component(color.blueComponent()),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn accent_color_is_in_range() {
+        let (r, g, b) = super::accent_color().expect("accent");
+        // macOS ships only saturated accents; blue is the default.
+        assert!(
+            r > 0 || g > 0 || b > 0,
+            "accent should not be black: {r},{g},{b}"
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -11,10 +11,10 @@ use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
 };
 use gpui::{
-    div, list, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, Div, ElementId,
-    Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
-    Stateful, StyleRefinement, Subscription, Task, Window,
+    div, ease_in_out, list, prelude::*, px, uniform_list, Animation, AnimationExt, AnyElement,
+    ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
+    FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
+    Point, Render, SharedString, Stateful, StyleRefinement, Subscription, Task, Window,
 };
 
 use crate::{
@@ -219,6 +219,8 @@ pub struct Explorer {
     grid_rows: usize,
     /// Edge length of a grid cell in px.
     grid_cell: f32,
+    /// Whether the keyboard-shortcut overview is showing.
+    show_shortcuts: bool,
 }
 
 impl Explorer {
@@ -287,6 +289,7 @@ impl Explorer {
             grid_columns: 1,
             grid_rows: 0,
             grid_cell: 112.0,
+            show_shortcuts: false,
         };
         this.load_dir(start, cx);
         this
@@ -1170,6 +1173,18 @@ impl Explorer {
         let ks = &event.keystroke;
         let (cmd, shift) = (ks.modifiers.platform, ks.modifiers.shift);
 
+        // The shortcut overview: ⌘/ or ? toggles, Escape closes.
+        if (cmd && ks.key == "/") || (!cmd && ks.key == "?") {
+            self.show_shortcuts = !self.show_shortcuts;
+            cx.notify();
+            return;
+        }
+        if self.show_shortcuts && ks.key == "escape" {
+            self.show_shortcuts = false;
+            cx.notify();
+            return;
+        }
+
         if !cmd {
             match (ks.key.as_str(), self.view_mode) {
                 ("home", _) => return self.move_cursor_to(false, shift, cx),
@@ -1340,6 +1355,9 @@ impl Render for Explorer {
             )
             .child(self.render_status_bar(&theme))
             .children(menu_layer)
+            .when(self.show_shortcuts, |el| {
+                el.child(self.render_shortcuts(&theme, window, cx))
+            })
     }
 }
 
@@ -2071,10 +2089,19 @@ impl Explorer {
                 .into_any_element(),
             Some(_) => {
                 let e = &selected[0];
+                // Fade in whenever a different item is selected: the
+                // animation id changes with the path.
+                let id = ElementId::NamedInteger("inspector".into(), path_hash(&e.path));
                 div()
+                    .id(id.clone())
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .with_animation(
+                        id,
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
+                        |el, delta| el.opacity(delta),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2183,11 +2210,21 @@ impl Explorer {
                     NoticeKind::Info => t.accent,
                     NoticeKind::Error => t.danger,
                 };
+                let id = ElementId::NamedInteger(
+                    "notice".into(),
+                    path_hash(PathBuf::from(notice.text.clone()).as_path()),
+                );
                 el.child(
                     div()
+                        .id(id.clone())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(color)
-                        .child(SharedString::from(notice.text)),
+                        .with_animation(
+                            id,
+                            Animation::new(Duration::from_millis(200)).with_easing(ease_in_out),
+                            |el, delta| el.opacity(delta),
+                        )
+                        .child(SharedString::from(notice.text.clone())),
                 )
             })
             .child(div().flex_1())
@@ -2582,6 +2619,181 @@ fn row_modified(e: &FileEntry, is_selected: bool, t: &Theme) -> AnyElement {
         })
         .child(format_modified(e.modified))
         .into_any_element()
+}
+
+/// Stable hash for animation ids (so they change exactly when the item does).
+fn path_hash(path: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
+/// The keyboard shortcuts, as shown in the overview (⌘/ or ?).
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Navigate",
+        &[
+            ("⌘↑", "Go to parent folder"),
+            ("⌘[  ·  ←", "Back"),
+            ("⌘]  ·  →", "Open selection"),
+            ("⌘↓  ·  ⌘O", "Open selection"),
+            ("⌘1  ·  ⌘2", "List view · Icon view"),
+            ("⌘+  ·  ⌘−", "Bigger · smaller icons"),
+        ],
+    ),
+    (
+        "Select",
+        &[
+            ("↑ ↓ ← →", "Move selection"),
+            ("⇧ + arrows", "Extend selection"),
+            ("⌘-click  ·  ⇧-click", "Toggle · range"),
+            ("⌘A", "Select all"),
+            ("Home  ·  End", "First · last item"),
+            ("Esc", "Select none"),
+        ],
+    ),
+    (
+        "Files",
+        &[
+            ("Enter", "Rename"),
+            ("⌘C  ·  ⌘X  ·  ⌘V", "Copy · cut · paste"),
+            ("⌘D", "Duplicate"),
+            ("⌘⇧N", "New folder"),
+            ("⌘⌫", "Move to Trash"),
+            ("Drag  ·  ⌥-drag", "Move · copy"),
+        ],
+    ),
+    (
+        "View",
+        &[
+            ("⌘F", "Search this folder"),
+            ("⌘⇧.", "Show hidden files"),
+            ("Click headers", "Sort columns"),
+            ("Right-click", "Context menu"),
+            ("⌘/  ·  ?", "This overview"),
+        ],
+    ),
+];
+
+impl Explorer {
+    /// A dimmed overlay with the keyboard shortcuts, grouped in two columns.
+    fn render_shortcuts(
+        &self,
+        t: &Theme,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let this_close = cx.entity();
+        let group = |title: &'static str, rows: &[(&'static str, &'static str)]| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .pb_1()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child(title),
+                )
+                .children(rows.iter().map(|(keys, what)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .h(px(22.0))
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(t.accent)
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(SharedString::from(keys.to_string())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.secondary_text)
+                                .child(SharedString::from(what.to_string())),
+                        )
+                }))
+        };
+        let column =
+            |groups: &'static [(&'static str, &'static [(&'static str, &'static str)])]| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .children(groups.iter().map(|(title, rows)| group(title, rows)))
+            };
+        div()
+            .id("shortcuts-overlay")
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000066))
+            .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                cx.stop_propagation();
+                this_close.update(cx, |this, cx| {
+                    this.show_shortcuts = false;
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, |_e, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("shortcuts-card")
+                    .w(px(720.0))
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .bg(t.menu_bg)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    .with_animation(
+                        "shortcuts-card",
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
+                        |el, delta| el.opacity(delta),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child("Keyboard Shortcuts"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.secondary_text)
+                                    .child("Press Esc or click outside to close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(24.0))
+                            .child(column(&SHORTCUTS[..2]))
+                            .child(column(&SHORTCUTS[2..])),
+                    ),
+            )
+    }
 }
 
 // ---- shared helpers -----------------------------------------------------------
