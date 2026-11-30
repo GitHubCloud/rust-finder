@@ -17,8 +17,11 @@ use gpui::{
     Point, Render, SharedString, Stateful, StyleRefinement, Subscription, Task, Window,
 };
 
+use crate::tr;
 use crate::{
+    config::{AppearanceSetting, Config, LangSetting},
     history::History,
+    i18n::{self, Tr},
     icons::{IconCache, IconKey, INSPECTOR_ICON, ROW_ICON},
     selection::{SelectModifiers, Selection},
     text_input::{TextInput, TextInputEvent},
@@ -56,8 +59,8 @@ impl DragPayload {
             [one] => one
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "1 item".into()),
-            many => format!("{} items", many.len()),
+                .unwrap_or_else(|| Tr::default().items(1)),
+            many => Tr::default().drag_label(many.len()),
         }
     }
 }
@@ -146,15 +149,21 @@ enum MenuAction {
     Trash,
     NewFolder,
     SelectAll,
+    /// Pin the appearance or go back to following the system.
+    Appearance(AppearanceSetting),
+    /// Pin the UI language or follow the system.
+    Language(LangSetting),
 }
 
 #[derive(Debug, Clone)]
 struct MenuItem {
     action: MenuAction,
-    label: &'static str,
+    label: String,
     enabled: bool,
     /// Draw a separator line above this item.
     separator: bool,
+    /// Show a check mark (settings-style items).
+    checked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +230,10 @@ pub struct Explorer {
     grid_cell: f32,
     /// Whether the keyboard-shortcut overview is showing.
     show_shortcuts: bool,
+    /// Persisted preferences (appearance, language).
+    config: Config,
+    /// Where the settings menu was opened, so it can be reopened in place.
+    settings_anchor: Option<Point<Pixels>>,
 }
 
 impl Explorer {
@@ -239,6 +252,13 @@ impl Explorer {
             })
             .collect();
 
+        let config = Config::load();
+        i18n::set_lang(config.effective_lang());
+        crate::theme::set_appearance_override(match config.appearance {
+            AppearanceSetting::System => None,
+            AppearanceSetting::Light => Some(gpui::WindowAppearance::Light),
+            AppearanceSetting::Dark => Some(gpui::WindowAppearance::Dark),
+        });
         let search_input = cx.new(|cx| TextInput::new("", 0..0, cx));
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -290,6 +310,8 @@ impl Explorer {
             grid_rows: 0,
             grid_cell: 112.0,
             show_shortcuts: false,
+            config,
+            settings_anchor: None,
         };
         this.load_dir(start, cx);
         this
@@ -598,34 +620,30 @@ impl Explorer {
             .collect()
     }
 
-    fn items(n: usize) -> String {
-        format!("{n} item{}", if n == 1 { "" } else { "s" })
-    }
-
-    /// `, 1 skipped` when a transfer skipped anything.
-    fn skipped_suffix(report: &ops::TransferReport) -> String {
-        match report.skipped.len() {
-            0 => String::new(),
-            n => format!(" · {n} skipped"),
-        }
-    }
-
     /// Turn a transfer report into a user-facing message. If nothing at all
     /// succeeded this is an error carrying the first reason, so the status
     /// bar never claims success for an operation that did nothing.
     fn outcome(
         success: impl Into<String>,
-        nothing_done: &'static str,
+        nothing_done: String,
         report: ops::TransferReport,
     ) -> anyhow::Result<(String, Vec<PathBuf>)> {
+        let tr = Tr::default();
         if report.created.is_empty() {
             if let Some((path, reason)) = report.skipped.first() {
                 anyhow::bail!("{nothing_done} “{}”: {reason}", path.display());
             }
-            anyhow::bail!("{nothing_done}: nothing to do");
+            anyhow::bail!(
+                "{nothing_done}: {}",
+                tr.pick("nothing to do", "没有可操作的项目")
+            );
         }
         Ok((
-            format!("{}{}", success.into(), Self::skipped_suffix(&report)),
+            format!(
+                "{}{}",
+                success.into(),
+                tr.skipped_suffix(report.skipped.len())
+            ),
             report.created,
         ))
     }
@@ -635,7 +653,7 @@ impl Explorer {
         if paths.is_empty() {
             return;
         }
-        let msg = format!("{} copied — press ⌘V to paste", Self::items(paths.len()));
+        let msg = Tr::default().copied_notice(paths.len());
         self.clipboard = Some(Clipboard {
             op: ClipOp::Copy,
             paths,
@@ -648,7 +666,7 @@ impl Explorer {
         if paths.is_empty() {
             return;
         }
-        let msg = format!("{} cut — press ⌘V to move", Self::items(paths.len()));
+        let msg = Tr::default().cut_notice(paths.len());
         self.clipboard = Some(Clipboard {
             op: ClipOp::Cut,
             paths,
@@ -666,19 +684,28 @@ impl Explorer {
         let dest = self.current_dir.clone();
         let n = clip.paths.len();
         self.perform_op(cx, move || {
-            let (verb, failed, report) = match clip.op {
+            let tr = Tr::default();
+            let (verb_en, verb_zh, failed_en, failed_zh, report) = match clip.op {
                 ClipOp::Copy => (
                     "Pasted",
-                    "Couldn't paste",
+                    "粘贴",
+                    "paste",
+                    "粘贴",
                     ops::copy_items(&clip.paths, &dest)?,
                 ),
                 ClipOp::Cut => (
                     "Moved",
-                    "Couldn't move",
+                    "移动",
+                    "move",
+                    "移动",
                     ops::move_items(&clip.paths, &dest)?,
                 ),
             };
-            Self::outcome(format!("{verb} {}", Self::items(n)), failed, report)
+            Self::outcome(
+                tr.verb_count(verb_en, verb_zh, n),
+                tr.could_not(failed_en, failed_zh),
+                report,
+            )
         });
     }
 
@@ -689,9 +716,10 @@ impl Explorer {
         }
         self.perform_op(cx, move || {
             let report = ops::trash_items(&paths)?;
+            let tr = Tr::default();
             Self::outcome(
-                format!("Moved {} to the Trash", Self::items(paths.len())),
-                "Couldn't move to the Trash",
+                tr.trashed(paths.len()),
+                tr.could_not("move to the Trash", "移到废纸篓"),
                 report,
             )
         });
@@ -700,8 +728,11 @@ impl Explorer {
     fn new_folder(&mut self, cx: &mut Context<Self>) {
         let dir = self.current_dir.clone();
         self.perform_op(cx, move || {
-            let path = ops::new_folder(&dir, "untitled folder")?;
-            Ok(("New folder created".to_string(), vec![path]))
+            let path = ops::new_folder(&dir, Tr::default().untitled_folder())?;
+            Ok((
+                tr!("New folder created", "已新建文件夹").to_string(),
+                vec![path],
+            ))
         });
     }
 
@@ -713,9 +744,10 @@ impl Explorer {
         let n = paths.len();
         self.perform_op(cx, move || {
             let report = ops::duplicate_items(&paths)?;
+            let tr = Tr::default();
             Self::outcome(
-                format!("Duplicated {}", Self::items(n)),
-                "Couldn't duplicate",
+                tr.verb_count("Duplicated", "已创建副本", n),
+                tr.could_not("duplicate", "创建副本"),
                 report,
             )
         });
@@ -782,7 +814,7 @@ impl Explorer {
         }
         self.perform_op(cx, move || {
             ops::rename(&old, &new)?;
-            Ok((format!("Renamed to “{name}”"), vec![new]))
+            Ok((Tr::default().renamed_to(&name), vec![new]))
         });
     }
 
@@ -831,22 +863,27 @@ impl Explorer {
         let n = sources.len();
         let target = target_dir.clone();
         self.perform_op(cx, move || {
-            let (verb, failed, report) = if copy {
+            let tr = Tr::default();
+            let (verb_en, verb_zh, failed_en, failed_zh, report) = if copy {
                 (
                     "Copied",
-                    "Couldn't copy",
+                    "拷贝",
+                    "copy",
+                    "拷贝",
                     ops::copy_items(&sources, &target)?,
                 )
             } else {
                 (
                     "Moved",
-                    "Couldn't move",
+                    "移动",
+                    "move",
+                    "移动",
                     ops::move_items(&sources, &target)?,
                 )
             };
             Self::outcome(
-                format!("{verb} {} to “{}”", Self::items(n), target.display()),
-                failed,
+                tr.verb_count_to(verb_en, verb_zh, n, &target),
+                tr.could_not(failed_en, failed_zh),
                 report,
             )
         });
@@ -880,36 +917,103 @@ impl Explorer {
         let has_selection = !self.selection.is_empty();
         let one = self.selection.single().is_some();
         let can_paste = self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty());
-        let item = |action, label, enabled, separator| MenuItem {
+        let item = |action, label: String, enabled, separator| MenuItem {
             action,
             label,
             enabled,
             separator,
+            checked: false,
         };
         let items = if on_entry {
             vec![
-                item(MenuAction::Open, "Open", one, false),
-                item(MenuAction::Rename, "Rename", one, false),
-                item(MenuAction::Duplicate, "Duplicate", has_selection, false),
-                item(MenuAction::Copy, "Copy", has_selection, true),
-                item(MenuAction::Cut, "Cut", has_selection, false),
-                item(MenuAction::Paste, "Paste", can_paste, false),
-                item(MenuAction::NewFolder, "New Folder", true, true),
-                item(MenuAction::Trash, "Move to Trash", has_selection, true),
+                item(
+                    MenuAction::Open,
+                    tr!("Open", "打开").to_string(),
+                    one,
+                    false,
+                ),
+                item(
+                    MenuAction::Rename,
+                    tr!("Rename", "重新命名").to_string(),
+                    one,
+                    false,
+                ),
+                item(
+                    MenuAction::Duplicate,
+                    tr!("Duplicate", "创建副本").to_string(),
+                    has_selection,
+                    false,
+                ),
+                item(
+                    MenuAction::Copy,
+                    tr!("Copy", "拷贝").to_string(),
+                    has_selection,
+                    true,
+                ),
+                item(
+                    MenuAction::Cut,
+                    tr!("Cut", "剪切").to_string(),
+                    has_selection,
+                    false,
+                ),
+                item(
+                    MenuAction::Paste,
+                    tr!("Paste", "粘贴").to_string(),
+                    can_paste,
+                    false,
+                ),
+                item(
+                    MenuAction::NewFolder,
+                    tr!("New Folder", "新建文件夹").to_string(),
+                    true,
+                    true,
+                ),
+                item(
+                    MenuAction::Trash,
+                    tr!("Move to Trash", "移到废纸篓").to_string(),
+                    has_selection,
+                    true,
+                ),
             ]
         } else {
             vec![
-                item(MenuAction::NewFolder, "New Folder", true, false),
-                item(MenuAction::Paste, "Paste", can_paste, true),
+                item(
+                    MenuAction::NewFolder,
+                    tr!("New Folder", "新建文件夹").to_string(),
+                    true,
+                    false,
+                ),
+                item(
+                    MenuAction::Paste,
+                    tr!("Paste", "粘贴").to_string(),
+                    can_paste,
+                    true,
+                ),
                 item(
                     MenuAction::SelectAll,
-                    "Select All",
+                    tr!("Select All", "全选").to_string(),
                     !self.entries.is_empty(),
                     true,
                 ),
             ]
         };
         self.menu = Some(ContextMenu { anchor, items });
+        cx.notify();
+    }
+
+    fn open_settings_menu(
+        &mut self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename_on_blur(cx);
+        self.focus_handle.focus(window, cx);
+        self.settings_anchor = Some(anchor);
+        self.menu = Some(ContextMenu {
+            anchor,
+            items: settings_menu_items(&self.config),
+        });
         cx.notify();
     }
 
@@ -956,6 +1060,37 @@ impl Explorer {
             MenuAction::Trash => self.trash_selected(cx),
             MenuAction::NewFolder => self.new_folder(cx),
             MenuAction::SelectAll => self.select_all(cx),
+            MenuAction::Appearance(setting) => self.set_appearance(setting),
+            MenuAction::Language(setting) => self.set_language(setting),
+        }
+    }
+
+    fn set_appearance(&mut self, setting: AppearanceSetting) {
+        self.config.appearance = setting;
+        crate::theme::set_appearance_override(match setting {
+            AppearanceSetting::System => None,
+            AppearanceSetting::Light => Some(gpui::WindowAppearance::Light),
+            AppearanceSetting::Dark => Some(gpui::WindowAppearance::Dark),
+        });
+        let _ = self.config.save();
+        self.open_settings_menu_again();
+    }
+
+    fn set_language(&mut self, setting: LangSetting) {
+        self.config.language = setting;
+        i18n::set_lang(self.config.effective_lang());
+        let _ = self.config.save();
+        self.open_settings_menu_again();
+    }
+
+    /// After toggling a setting, reopen the menu at the same place so the
+    /// check marks update and the user can pick again.
+    fn open_settings_menu_again(&mut self) {
+        if let Some(anchor) = self.settings_anchor.take() {
+            self.menu = Some(ContextMenu {
+                anchor,
+                items: settings_menu_items(&self.config),
+            });
         }
     }
 
@@ -1268,20 +1403,23 @@ impl Explorer {
 
     fn status_text(&self) -> String {
         match &self.load_state {
-            LoadState::Loading if self.is_searching() => "Searching…".to_string(),
-            LoadState::Loading => "Loading…".to_string(),
-            LoadState::Failed(_) => "Unable to display this folder".to_string(),
+            LoadState::Loading if self.is_searching() => tr!("Searching…", "正在搜索…").to_string(),
+            LoadState::Loading => tr!("Loading…", "正在加载…").to_string(),
+            LoadState::Failed(_) => {
+                tr!("Unable to display this folder", "无法显示此文件夹").to_string()
+            }
             LoadState::Idle if self.is_searching() => {
                 let n = self.entries.len();
                 let q = self.search_query.as_deref().unwrap_or("");
-                format!("{n} result{} for “{q}”", if n == 1 { "" } else { "s" })
+                Tr::default().results_for(n, q)
             }
             LoadState::Idle => {
                 let n = self.entries.len();
                 let s = self.selection.len();
-                let mut s_text = format!("{n} item{}", if n == 1 { "" } else { "s" });
+                let tr = Tr::default();
+                let mut s_text = tr.items(n);
                 if !self.selection.is_empty() {
-                    s_text.push_str(&format!(", {s} selected"));
+                    s_text.push_str(&tr.selected_suffix(s));
                 }
                 s_text
             }
@@ -1294,7 +1432,10 @@ impl Explorer {
 pub fn breadcrumb_items(path: &std::path::Path) -> Vec<(String, PathBuf)> {
     use std::path::Component;
     let root = PathBuf::from("/");
-    let mut items = vec![("Macintosh HD".to_string(), root.clone())];
+    let mut items = vec![(
+        tr!("Macintosh HD", "Macintosh HD").to_string(),
+        root.clone(),
+    )];
     let mut acc = root;
     for comp in path.components() {
         if let Component::Normal(name) = comp {
@@ -1320,6 +1461,10 @@ impl Render for Explorer {
         let theme = theme::current(cx);
         let focus_handle = self.focus_handle.clone();
         let focus_handle_for_click = focus_handle.clone();
+        // Repaint when the system switches light/dark.
+        window
+            .observe_window_appearance(|_w, cx| cx.refresh_windows())
+            .detach();
         let menu_layer: Option<AnyElement> = self.menu.clone().map(|menu| {
             self.render_menu(menu, &theme, window, cx)
                 .into_any_element()
@@ -1444,6 +1589,8 @@ impl Explorer {
                     })
             }))
             .child(div().flex_1())
+            .child(self.render_settings_button(t, cx))
+            .child(div().w_2())
             .child(self.render_view_toggle(t, cx))
             .child(div().w_2())
             .child(
@@ -1530,8 +1677,49 @@ impl Explorer {
             .bg(t.background)
             .border_1()
             .border_color(t.border)
-            .child(button("view-list", "☰", ViewMode::List, "List view (⌘1)"))
-            .child(button("view-grid", "▦", ViewMode::Grid, "Icon view (⌘2)"))
+            .child(button(
+                "view-list",
+                "☰",
+                ViewMode::List,
+                tr!("List view (⌘1)", "列表视图 (⌘1)"),
+            ))
+            .child(button(
+                "view-grid",
+                "▦",
+                ViewMode::Grid,
+                tr!("Icon view (⌘2)", "图标视图 (⌘2)"),
+            ))
+    }
+
+    /// The ⚙ button that opens the settings menu (appearance, language).
+    fn render_settings_button(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let label = tr!("Settings", "设置").to_string();
+        div()
+            .id("settings-button")
+            .tooltip(move |_w, cx| {
+                cx.new(|_| TooltipLabel {
+                    text: SharedString::from(label.clone()),
+                })
+                .into()
+            })
+            .size(px(26.0))
+            .flex()
+            .justify_center()
+            .items_center()
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .text_color(t.secondary_text)
+            .cursor_pointer()
+            .hover(move |s: StyleRefinement| s.bg(t.hover))
+            .on_click(move |_e, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.open_settings_menu(window.mouse_position(), window, cx)
+                });
+            })
+            .child("⚙")
     }
 
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1564,7 +1752,7 @@ impl Explorer {
             .home
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Home".to_string());
+            .unwrap_or_else(|| tr!("Home", "个人目录").to_string());
 
         let favorites: Vec<AnyElement> = self
             .favorites
@@ -1582,7 +1770,10 @@ impl Explorer {
 
         let locations: Vec<AnyElement> = [
             (home_label, self.home.clone()),
-            ("Macintosh HD".to_string(), PathBuf::from("/")),
+            (
+                tr!("Macintosh HD", "Macintosh HD").to_string(),
+                PathBuf::from("/"),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -1603,8 +1794,8 @@ impl Explorer {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.border)
-            .child(sidebar_section("Favorites", t, favorites))
-            .child(sidebar_section("Locations", t, locations))
+            .child(sidebar_section(tr!("Favorites", "个人收藏"), t, favorites))
+            .child(sidebar_section(tr!("Locations", "位置"), t, locations))
     }
 
     fn render_content(
@@ -1681,7 +1872,7 @@ impl Explorer {
                 .child(
                     div()
                         .text_color(t.danger)
-                        .child("Could not open this folder"),
+                        .child(tr!("Could not open this folder", "无法打开此文件夹")),
                 )
                 .child(
                     div()
@@ -2016,28 +2207,28 @@ impl Explorer {
             .border_color(t.border)
             .child(div().flex_1().pl(px(ROW_ICON_SIZE + 12.0)).child(column(
                 "col-name",
-                "Name",
+                tr!("Name", "名称"),
                 SortKey::Name,
                 None,
                 false,
             )))
             .child(column(
                 "col-size",
-                "Size",
+                tr!("Size", "大小"),
                 SortKey::Size,
                 Some(px(COL_SIZE)),
                 true,
             ))
             .child(column(
                 "col-kind",
-                "Kind",
+                tr!("Kind", "种类"),
                 SortKey::Kind,
                 Some(px(COL_KIND)),
                 false,
             ))
             .child(column(
                 "col-modified",
-                "Date Modified",
+                tr!("Date Modified", "修改时间"),
                 SortKey::Modified,
                 Some(px(COL_MODIFIED)),
                 false,
@@ -2085,7 +2276,7 @@ impl Explorer {
         let body: AnyElement = match self.selection.single() {
             None if selected.is_empty() => div()
                 .text_color(t.secondary_text)
-                .child("No selection")
+                .child(tr!("No selection", "未选择任何项目"))
                 .into_any_element(),
             Some(_) => {
                 let e = &selected[0];
@@ -2119,7 +2310,7 @@ impl Explorer {
                             .line_clamp(2)
                             .child(SharedString::from(e.name.clone())),
                     )
-                    .child(meta_row("Kind", kind_label(e), t))
+                    .child(meta_row(tr!("Kind", "种类"), kind_label(e), t))
                     .child(if e.kind == EntryKind::Directory {
                         let count = self
                             .item_counts
@@ -2127,13 +2318,17 @@ impl Explorer {
                             .and_then(|c| *c)
                             .map(|n| n.to_string())
                             .unwrap_or_else(|| "…".to_string());
-                        meta_row("Items", count, t)
+                        meta_row(tr!("Items", "项目数"), count, t)
                     } else {
-                        meta_row("Size", e.human_size(), t)
+                        meta_row(tr!("Size", "大小"), e.human_size(), t)
                     })
-                    .child(meta_row("Modified", format_modified(e.modified), t))
                     .child(meta_row(
-                        "Permissions",
+                        tr!("Modified", "修改时间"),
+                        format_modified(e.modified),
+                        t,
+                    ))
+                    .child(meta_row(
+                        tr!("Permissions", "权限"),
                         format!(
                             "{} ({:o})",
                             explorer_core::permission_string(e.mode),
@@ -2142,7 +2337,7 @@ impl Explorer {
                         t,
                     ))
                     .child(meta_row(
-                        "Location",
+                        tr!("Location", "位置"),
                         self.current_dir.display().to_string(),
                         t,
                     ))
@@ -2164,11 +2359,15 @@ impl Explorer {
                             .text_base()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text)
-                            .child(format!("{n} items selected")),
+                            .child(Tr::default().items_selected(n)),
                     )
-                    .child(meta_row("Folders", dirs.to_string(), t))
-                    .child(meta_row("Files", (n - dirs).to_string(), t))
-                    .child(meta_row("Total size", explorer_core::format_size(bytes), t))
+                    .child(meta_row(tr!("Folders", "文件夹"), dirs.to_string(), t))
+                    .child(meta_row(tr!("Files", "文件"), (n - dirs).to_string(), t))
+                    .child(meta_row(
+                        tr!("Total size", "总大小"),
+                        explorer_core::format_size(bytes),
+                        t,
+                    ))
                     .into_any_element()
             }
         };
@@ -2186,7 +2385,7 @@ impl Explorer {
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(t.secondary_text)
-                    .child("Inspector"),
+                    .child(tr!("Inspector", "检查器")),
             )
             .child(body)
     }
@@ -2289,7 +2488,11 @@ impl Explorer {
                                         });
                                     })
                             })
-                            .child(item.label),
+                            .child(format!(
+                                "{}{}",
+                                if item.checked { "✓  " } else { "    " },
+                                item.label
+                            )),
                     )
             })
             .collect::<Vec<_>>();
@@ -2629,52 +2832,117 @@ fn path_hash(path: &std::path::Path) -> u64 {
     h.finish()
 }
 
-/// The keyboard shortcuts, as shown in the overview (⌘/ or ?).
-const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "Navigate",
-        &[
-            ("⌘↑", "Go to parent folder"),
-            ("⌘[  ·  ←", "Back"),
-            ("⌘]  ·  →", "Open selection"),
-            ("⌘↓  ·  ⌘O", "Open selection"),
-            ("⌘1  ·  ⌘2", "List view · Icon view"),
-            ("⌘+  ·  ⌘−", "Bigger · smaller icons"),
-        ],
-    ),
-    (
-        "Select",
-        &[
-            ("↑ ↓ ← →", "Move selection"),
-            ("⇧ + arrows", "Extend selection"),
-            ("⌘-click  ·  ⇧-click", "Toggle · range"),
-            ("⌘A", "Select all"),
-            ("Home  ·  End", "First · last item"),
-            ("Esc", "Select none"),
-        ],
-    ),
-    (
-        "Files",
-        &[
-            ("Enter", "Rename"),
-            ("⌘C  ·  ⌘X  ·  ⌘V", "Copy · cut · paste"),
-            ("⌘D", "Duplicate"),
-            ("⌘⇧N", "New folder"),
-            ("⌘⌫", "Move to Trash"),
-            ("Drag  ·  ⌥-drag", "Move · copy"),
-        ],
-    ),
-    (
-        "View",
-        &[
-            ("⌘F", "Search this folder"),
-            ("⌘⇧.", "Show hidden files"),
-            ("Click headers", "Sort columns"),
-            ("Right-click", "Context menu"),
-            ("⌘/  ·  ?", "This overview"),
-        ],
-    ),
-];
+/// The keyboard shortcuts shown in the overview (⌘/ or ?), in the active
+/// language: (group title, [(keys, description)]).
+fn shortcut_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    vec![
+        (
+            tr!("Navigate", "导航"),
+            vec![
+                ("⌘↑", tr!("Go to parent folder", "回到上一级文件夹")),
+                ("⌘[  ·  ←", tr!("Back", "后退")),
+                ("⌘]  ·  →", tr!("Open selection", "打开所选项目")),
+                ("⌘↓  ·  ⌘O", tr!("Open selection", "打开所选项目")),
+                (
+                    "⌘1  ·  ⌘2",
+                    tr!("List view · Icon view", "列表视图 · 图标视图"),
+                ),
+                (
+                    "⌘+  ·  ⌘−",
+                    tr!("Bigger · smaller icons", "放大 · 缩小图标"),
+                ),
+            ],
+        ),
+        (
+            tr!("Select", "选择"),
+            vec![
+                ("↑ ↓ ← →", tr!("Move selection", "移动选择")),
+                ("⇧ + arrows", tr!("Extend selection", "扩展选择")),
+                ("⌘-click  ·  ⇧-click", tr!("Toggle · range", "切换 · 范围")),
+                ("⌘A", tr!("Select all", "全选")),
+                (
+                    "Home  ·  End",
+                    tr!("First · last item", "第一项 · 最后一项"),
+                ),
+                ("Esc", tr!("Select none", "取消选择")),
+            ],
+        ),
+        (
+            tr!("Files", "文件"),
+            vec![
+                ("Enter", tr!("Rename", "重新命名")),
+                (
+                    "⌘C  ·  ⌘X  ·  ⌘V",
+                    tr!("Copy · cut · paste", "拷贝 · 剪切 · 粘贴"),
+                ),
+                ("⌘D", tr!("Duplicate", "创建副本")),
+                ("⌘⇧N", tr!("New folder", "新建文件夹")),
+                ("⌘⌫", tr!("Move to Trash", "移到废纸篓")),
+                ("Drag  ·  ⌥-drag", tr!("Move · copy", "移动 · 复制")),
+            ],
+        ),
+        (
+            tr!("View", "视图"),
+            vec![
+                ("⌘F", tr!("Search this folder", "搜索此文件夹")),
+                ("⌘⇧.", tr!("Show hidden files", "显示隐藏文件")),
+                ("Click headers", tr!("Sort columns", "按列排序")),
+                ("Right-click", tr!("Context menu", "右键菜单")),
+                ("⌘/  ·  ?", tr!("This overview", "本快捷键总览")),
+            ],
+        ),
+    ]
+}
+
+/// The settings menu: appearance and language, each with a "follow the
+/// system" option. The active option carries a check mark.
+fn settings_menu_items(config: &Config) -> Vec<MenuItem> {
+    let check = |action, label: String, checked, separator| MenuItem {
+        action,
+        label,
+        enabled: true,
+        separator,
+        checked,
+    };
+    vec![
+        check(
+            MenuAction::Appearance(AppearanceSetting::System),
+            tr!("Appearance: System", "外观：跟随系统").to_string(),
+            config.appearance == AppearanceSetting::System,
+            false,
+        ),
+        check(
+            MenuAction::Appearance(AppearanceSetting::Light),
+            tr!("Appearance: Light", "外观：浅色").to_string(),
+            config.appearance == AppearanceSetting::Light,
+            false,
+        ),
+        check(
+            MenuAction::Appearance(AppearanceSetting::Dark),
+            tr!("Appearance: Dark", "外观：深色").to_string(),
+            config.appearance == AppearanceSetting::Dark,
+            false,
+        ),
+        check(
+            MenuAction::Language(LangSetting::System),
+            tr!("Language: System", "语言：跟随系统").to_string(),
+            config.language == LangSetting::System,
+            true,
+        ),
+        check(
+            MenuAction::Language(LangSetting::En),
+            format!("Language: {}", i18n::Lang::En.display_name()),
+            config.language == LangSetting::En,
+            false,
+        ),
+        check(
+            MenuAction::Language(LangSetting::ZhHans),
+            format!("语言：{}", i18n::Lang::ZhHans.display_name()),
+            config.language == LangSetting::ZhHans,
+            false,
+        ),
+    ]
+}
 
 impl Explorer {
     /// A dimmed overlay with the keyboard shortcuts, grouped in two columns.
@@ -2721,16 +2989,14 @@ impl Explorer {
                         )
                 }))
         };
-        let column =
-            |groups: &'static [(&'static str, &'static [(&'static str, &'static str)])]| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(groups.iter().map(|(title, rows)| group(title, rows)))
-            };
+        let column = |groups: &[(&'static str, Vec<(&'static str, &'static str)>)]| {
+            div().flex_1().min_w_0().flex().flex_col().gap_4().children(
+                groups
+                    .iter()
+                    .map(|(title, rows)| group(title, rows.as_slice())),
+            )
+        };
+        let groups = shortcut_groups();
         div()
             .id("shortcuts-overlay")
             .absolute()
@@ -2776,21 +3042,19 @@ impl Explorer {
                                     .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text)
-                                    .child("Keyboard Shortcuts"),
+                                    .child(tr!("Keyboard Shortcuts", "键盘快捷键")),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.secondary_text)
-                                    .child("Press Esc or click outside to close"),
-                            ),
+                            .child(div().text_xs().text_color(t.secondary_text).child(tr!(
+                                "Press Esc or click outside to close",
+                                "按 Esc 或点击外部关闭"
+                            ))),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(24.0))
-                            .child(column(&SHORTCUTS[..2]))
-                            .child(column(&SHORTCUTS[2..])),
+                            .child(column(&groups[..2]))
+                            .child(column(&groups[2..])),
                     ),
             )
     }
@@ -2856,8 +3120,8 @@ fn meta_row(label: &str, value: String, t: &Theme) -> impl IntoElement {
 /// Human label for the Kind column and the inspector.
 fn kind_label(e: &FileEntry) -> String {
     match e.kind {
-        EntryKind::Directory => "Folder".to_string(),
-        _ if e.extension.is_empty() => "Document".to_string(),
+        EntryKind::Directory => tr!("Folder", "文件夹").to_string(),
+        _ if e.extension.is_empty() => tr!("Document", "文稿").to_string(),
         _ => e.extension.to_uppercase(),
     }
 }

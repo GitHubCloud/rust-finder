@@ -3,7 +3,10 @@
 //! so selections match what Finder highlights with.
 
 use std::{
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -11,6 +14,28 @@ use gpui::{rgb, App, Rgba, SharedString, WindowAppearance};
 
 /// System accent, refreshed at most once a second (NSColor is not free).
 static ACCENT: Mutex<Option<(Instant, Rgba)>> = Mutex::new(None);
+
+/// Pinned appearance: 0 = follow the system, 1 = light, 2 = dark.
+static APPEARANCE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Pin the appearance (`None` follows the system again).
+pub fn set_appearance_override(appearance: Option<WindowAppearance>) {
+    let value = match appearance {
+        None => 0,
+        Some(WindowAppearance::Light | WindowAppearance::VibrantLight) => 1,
+        Some(WindowAppearance::Dark | WindowAppearance::VibrantDark) => 2,
+    };
+    APPEARANCE_OVERRIDE.store(value, Ordering::Relaxed);
+}
+
+/// The appearance to render with: the pinned one, else the window's.
+pub fn effective_appearance(cx: &App) -> WindowAppearance {
+    match APPEARANCE_OVERRIDE.load(Ordering::Relaxed) {
+        1 => WindowAppearance::Light,
+        2 => WindowAppearance::Dark,
+        _ => cx.window_appearance(),
+    }
+}
 
 fn system_accent() -> Rgba {
     let mut slot = ACCENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -108,7 +133,7 @@ pub fn init(_cx: &mut App) {}
 /// Theme matching the current system appearance and accent colour.
 pub fn current(cx: &App) -> Theme {
     let accent = system_accent();
-    match cx.window_appearance() {
+    match effective_appearance(cx) {
         WindowAppearance::Dark => Theme::dark(accent),
         _ => Theme::light(accent),
     }

@@ -14,6 +14,8 @@ explorer-core = { path = "../core" }
 explorer-platform = { path = "../platform" }
 image.workspace = true
 smallvec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 anyhow.workspace = true

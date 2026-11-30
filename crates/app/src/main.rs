@@ -6,8 +6,10 @@
 //! - `history`   — back/forward stack (pure)
 //! - `theme`     — design tokens, follows system appearance
 
+mod config;
 mod explorer;
 mod history;
+mod i18n;
 mod icons;
 mod selection;
 mod text_input;
