@@ -11,9 +11,9 @@ use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
 };
 use gpui::{
-    div, list, prelude::*, px, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Render,
-    SharedString, StyleRefinement, Subscription, Task, Window,
+    div, list, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, ElementId, Entity,
+    FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
+    Point, Render, SharedString, StyleRefinement, Subscription, Task, Window,
 };
 
 use crate::{
@@ -30,6 +30,17 @@ const MENU_WIDTH: f32 = 210.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 /// Pause after the last keystroke before a search runs.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Sidebar + inspector widths, for computing how many grid cells fit.
+const SIDE_PANELS: f32 = 190.0 + 230.0;
+/// Grid cell size range for ⌘+ / ⌘-.
+const GRID_CELL_MIN: f32 = 80.0;
+const GRID_CELL_MAX: f32 = 180.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    List,
+    Grid,
+}
 
 /// Row height of the file list.
 const ROW_HEIGHT: f32 = 28.0;
@@ -160,6 +171,13 @@ pub struct Explorer {
 
     /// System file icons, loaded in the background.
     icons: Rc<IconCache>,
+    view_mode: ViewMode,
+    /// Scroll state for the icon grid (one item per row of cells).
+    grid_state: ListState,
+    grid_columns: usize,
+    grid_rows: usize,
+    /// Edge length of a grid cell in px.
+    grid_cell: f32,
 }
 
 impl Explorer {
@@ -223,6 +241,11 @@ impl Explorer {
             search_generation: 0,
             search_task: None,
             icons: Rc::new(IconCache::new()),
+            view_mode: ViewMode::List,
+            grid_state: ListState::new(0, ListAlignment::Top, px(120.0)),
+            grid_columns: 1,
+            grid_rows: 0,
+            grid_cell: 112.0,
         };
         this.load_dir(start, cx);
         this
@@ -391,6 +414,7 @@ impl Explorer {
                 let len = entries.len();
                 self.entries = Rc::new(entries);
                 self.sort_entries_in_place();
+                self.grid_rows = 0;
                 self.load_state = LoadState::Idle;
                 self.list_state
                     .reset_with_uniform_height(len, px(ROW_HEIGHT));
@@ -929,6 +953,7 @@ impl Explorer {
                 let len = entries.len();
                 this.entries = Rc::new(entries);
                 this.sort_entries_in_place();
+                this.grid_rows = 0;
                 if !this.apply_pending_selection(len) {
                     this.selection.clear();
                     if let Some(i) =
@@ -1010,7 +1035,31 @@ impl Explorer {
 
     fn reveal_cursor(&self) {
         if let Some(cursor) = self.selection.cursor() {
-            self.list_state.scroll_to_reveal_item(cursor);
+            match self.view_mode {
+                ViewMode::List => self.list_state.scroll_to_reveal_item(cursor),
+                ViewMode::Grid => self
+                    .grid_state
+                    .scroll_to_reveal_item(cursor / self.grid_columns.max(1)),
+            }
+        }
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.rename = None;
+            self.reveal_cursor();
+            cx.notify();
+        }
+    }
+
+    fn zoom_grid(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (self.grid_cell + delta * 12.0).clamp(GRID_CELL_MIN, GRID_CELL_MAX);
+        if next != self.grid_cell {
+            self.grid_cell = next;
+            self.grid_rows = 0; // force the grid to re-measure
+            self.reveal_cursor();
+            cx.notify();
         }
     }
 
@@ -1028,14 +1077,25 @@ impl Explorer {
         let (cmd, shift) = (ks.modifiers.platform, ks.modifiers.shift);
 
         if !cmd {
-            match ks.key.as_str() {
-                "home" => return self.move_cursor_to(false, shift, cx),
-                "end" => return self.move_cursor_to(true, shift, cx),
-                // Finder's Left = back, Right = open.
-                "down" => return self.move_cursor(1, shift, cx),
-                "up" => return self.move_cursor(-1, shift, cx),
-                "left" if !shift => return self.go_back(cx),
-                "right" if !shift => return self.open_selected(cx),
+            match (ks.key.as_str(), self.view_mode) {
+                ("home", _) => return self.move_cursor_to(false, shift, cx),
+                ("end", _) => return self.move_cursor_to(true, shift, cx),
+                // List: Finder's Left = back, Right = open. Grid: arrows
+                // move by one cell, a row at a time vertically.
+                ("down", ViewMode::List) => return self.move_cursor(1, shift, cx),
+                ("up", ViewMode::List) => return self.move_cursor(-1, shift, cx),
+                ("left", ViewMode::List) if !shift => return self.go_back(cx),
+                ("right", ViewMode::List) if !shift => return self.open_selected(cx),
+                ("down", ViewMode::Grid) => {
+                    let cols = self.grid_columns.max(1) as i32;
+                    return self.move_cursor(cols, shift, cx);
+                }
+                ("up", ViewMode::Grid) => {
+                    let cols = -(self.grid_columns.max(1) as i32);
+                    return self.move_cursor(cols, shift, cx);
+                }
+                ("left", ViewMode::Grid) => return self.move_cursor(-1, shift, cx),
+                ("right", ViewMode::Grid) => return self.move_cursor(1, shift, cx),
                 _ => {}
             }
         }
@@ -1048,6 +1108,10 @@ impl Explorer {
                 ("down", false) => return self.open_selected(cx),
                 ("o", false) => return self.open_selected(cx),
                 ("f", _) => return self.focus_search(window, cx),
+                ("1", _) => return self.set_view_mode(ViewMode::List, cx),
+                ("2", _) => return self.set_view_mode(ViewMode::Grid, cx),
+                ("-", _) => return self.zoom_grid(-1.0, cx),
+                ("=" | "+", _) => return self.zoom_grid(1.0, cx),
                 ("a", false) => return self.select_all(cx),
                 ("[", false) => return self.go_back(cx),
                 ("]", false) => return self.go_forward(cx),
@@ -1261,6 +1325,8 @@ impl Explorer {
                     })
             }))
             .child(div().flex_1())
+            .child(self.render_view_toggle(t, cx))
+            .child(div().w_2())
             .child(
                 div()
                     .id("search-box")
@@ -1301,6 +1367,52 @@ impl Explorer {
                         )
                     }),
             )
+    }
+
+    /// List / Grid switch, like Finder's view buttons.
+    fn render_view_toggle(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let button =
+            |id: &'static str, glyph: &'static str, mode: ViewMode, tooltip: &'static str| {
+                let this = this.clone();
+                let active = self.view_mode == mode;
+                div()
+                    .id(id)
+                    .tooltip(move |_w, cx| {
+                        cx.new(|_| TooltipLabel {
+                            text: SharedString::from(tooltip),
+                        })
+                        .into()
+                    })
+                    .size(px(26.0))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .rounded_md()
+                    .text_color(if active {
+                        t.on_selection
+                    } else {
+                        t.secondary_text
+                    })
+                    .bg(if active { t.accent } else { t.sidebar })
+                    .cursor_pointer()
+                    .hover(move |s: StyleRefinement| s.bg(t.hover))
+                    .on_click(move |_e, _w, cx| {
+                        this.update(cx, |this, cx| this.set_view_mode(mode, cx))
+                    })
+                    .child(glyph)
+            };
+        div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .p(px(2.0))
+            .rounded_md()
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .child(button("view-list", "☰", ViewMode::List, "List view (⌘1)"))
+            .child(button("view-grid", "▦", ViewMode::Grid, "Icon view (⌘2)"))
     }
 
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1377,12 +1489,32 @@ impl Explorer {
     }
 
     fn render_content(
-        &self,
+        &mut self,
         t: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity();
+        // Grid geometry depends on the available width and the zoom level.
+        let grid_cell = self.grid_cell;
+        let avail = window.viewport_size().width.as_f32() - SIDE_PANELS - 24.0;
+        self.grid_columns = ((avail / (grid_cell + 8.0)).floor() as usize).max(1);
+        let grid_rows = self.entries.len().div_ceil(self.grid_columns);
+        if grid_rows != self.grid_rows {
+            self.grid_rows = grid_rows;
+            self.grid_state
+                .reset_with_uniform_height(grid_rows, px(grid_cell + 8.0));
+        }
+        if self.view_mode == ViewMode::Grid {
+            for entry in self.entries.iter() {
+                let key = IconKey::for_entry(entry);
+                self.icons
+                    .clone()
+                    .ensure_loaded(key, INSPECTOR_ICON, entry.path.clone(), cx);
+            }
+        }
+        let grid_columns = self.grid_columns;
+        let is_grid = self.view_mode == ViewMode::Grid;
         let entries = Rc::clone(&self.entries);
         let selection = self.selection.clone();
         let theme = t.clone();
@@ -1397,9 +1529,11 @@ impl Explorer {
         });
         let search_hits = self.search_hits.clone();
         let icons = Rc::clone(&self.icons);
-        for entry in self.entries.iter() {
-            let key = IconKey::for_entry(entry);
-            icons.ensure_loaded(key, ROW_ICON, entry.path.clone(), cx);
+        if !is_grid {
+            for entry in self.entries.iter() {
+                let key = IconKey::for_entry(entry);
+                icons.ensure_loaded(key, ROW_ICON, entry.path.clone(), cx);
+            }
         }
         let name_width = name_column_width(window.viewport_size().width);
         // The rename field wraps to the Name column, like Finder, instead of
@@ -1437,6 +1571,142 @@ impl Explorer {
                         .child(err.clone()),
                 )
                 .into_any_element(),
+            _ if is_grid => {
+                let this_click = this.clone();
+                let this_menu = this.clone();
+                let this_press = this.clone();
+                let icons = icons.clone();
+                let cell_px = grid_cell;
+                uniform_list("grid", grid_rows, move |row_range, _window, _cx| {
+                    row_range
+                        .map(|row| {
+                            let cells = (0..grid_columns)
+                                .filter_map(|col| {
+                                    let index = row * grid_columns + col;
+                                    let entry = entries.get(index)?;
+                                    let is_selected = selection.contains(index);
+                                    let is_cursor =
+                                        selection.cursor() == Some(index) && !is_selected;
+                                    let is_cut = cut_paths.contains(&entry.path);
+                                    let icon =
+                                        icons.get(&IconKey::for_entry(entry), INSPECTOR_ICON);
+                                    let renaming =
+                                        matches!(&rename, Some((i, input)) if *i == index)
+                                            .then(|| rename.as_ref().unwrap().1.clone());
+                                    let this_click = this_click.clone();
+                                    let this_menu = this_menu.clone();
+                                    let this_press = this_press.clone();
+                                    let pressed_path = entry.path.clone();
+                                    Some(
+                                        div()
+                                            .id(ElementId::Integer(index as u64))
+                                            .w(px(cell_px))
+                                            .h(px(cell_px + 4.0))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_start()
+                                            .gap_1()
+                                            .pt(px(8.0))
+                                            .px(px(4.0))
+                                            .rounded_md()
+                                            .bg(if is_selected {
+                                                theme.selection
+                                            } else {
+                                                theme.background
+                                            })
+                                            .when(is_cursor, |el| {
+                                                el.border_1().border_color(theme.cursor_ring)
+                                            })
+                                            .when(!is_selected, |el| {
+                                                el.hover(move |s: StyleRefinement| {
+                                                    s.bg(theme.hover)
+                                                })
+                                            })
+                                            .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                                                cx.stop_propagation();
+                                                this_press.update(cx, |this, cx| {
+                                                    let renaming_other = this
+                                                        .rename
+                                                        .as_ref()
+                                                        .is_some_and(|r| r.path != pressed_path);
+                                                    if renaming_other {
+                                                        this.commit_rename_on_blur(cx);
+                                                    }
+                                                });
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                move |event, window, cx| {
+                                                    this_menu.update(cx, |this, cx| {
+                                                        this.on_row_right_click(
+                                                            index, event, window, cx,
+                                                        )
+                                                    });
+                                                },
+                                            )
+                                            .on_click(move |event, window, cx| {
+                                                this_click.update(cx, |this, cx| {
+                                                    this.on_row_click(index, event, window, cx)
+                                                });
+                                            })
+                                            .child(match renaming {
+                                                Some(input) => div()
+                                                    .w_full()
+                                                    .min_h(px(20.0))
+                                                    .child(input)
+                                                    .into_any_element(),
+                                                None => div()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .items_center()
+                                                    .h(px(52.0))
+                                                    .child(match icon {
+                                                        Some(image) => gpui::img(image)
+                                                            .size(px(48.0))
+                                                            .into_any_element(),
+                                                        None => div()
+                                                            .text_xs()
+                                                            .text_color(theme.secondary_text)
+                                                            .child("·")
+                                                            .into_any_element(),
+                                                    })
+                                                    .into_any_element(),
+                                            })
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_xs()
+                                                    .text_center()
+                                                    .line_clamp(2)
+                                                    .overflow_hidden()
+                                                    .text_color(if is_selected {
+                                                        theme.on_selection
+                                                    } else {
+                                                        theme.text
+                                                    })
+                                                    .when(is_cut && !is_selected, |el| {
+                                                        el.opacity(0.45)
+                                                    })
+                                                    .child(SharedString::from(entry.name.clone())),
+                                            )
+                                            .into_any_element(),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .children(cells)
+                                .into_any_element()
+                        })
+                        .collect()
+                })
+                .flex_1()
+                .into_any_element()
+            }
             _ => list(self.list_state.clone(), move |index, _window, _cx| {
                 let is_selected = selection.contains(index);
                 let is_cursor = selection.cursor() == Some(index) && !is_selected;
@@ -1542,7 +1812,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .bg(t.background)
-            .child(self.render_table_header(t, cx))
+            .when(!is_grid, |el| el.child(self.render_table_header(t, cx)))
             .child(
                 div()
                     .id("content-body")
