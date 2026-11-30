@@ -48,9 +48,6 @@ pub struct TextInput {
     /// Wrap text to this width (rename fields wrap like Finder's); `None`
     /// shapes a single unbounded line.
     wrap_width: Option<Pixels>,
-    /// Height of the last wrapped layout; drives the element's requested
-    /// height one frame later, so a growing rename box re-lays out its row.
-    last_height: Pixels,
     /// Line height used for the last layout (mouse hit-testing needs it).
     last_line_height: Pixels,
     /// Background colour for the selection highlight.
@@ -72,7 +69,6 @@ impl TextInput {
             last_lines: None,
             last_bounds: None,
             wrap_width: None,
-            last_height: px(0.),
             last_line_height: px(0.),
             selection_bg: gpui::rgb(0x0a84ff).into(),
         }
@@ -618,8 +614,46 @@ struct TextFieldState {
     lines: Vec<WrappedLine>,
 }
 
+impl TextField {
+    /// Shape the current text (wrapped if a wrap width is set). Called from
+    /// `request_layout` so the element's height is right on the first frame.
+    fn shape(&self, window: &Window, cx: &App) -> (Vec<WrappedLine>, Pixels) {
+        let input = self.input.read(cx);
+        let style = window.text_style();
+        let base = gpui::TextRun {
+            len: input.content.len(),
+            font: style.font(),
+            color: self.theme.text.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = input.runs(base);
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let lines: Vec<WrappedLine> = window
+            .text_system()
+            .shape_text(
+                SharedString::from(input.content.clone()),
+                font_size,
+                &runs,
+                input.wrap_width.map(|w| w.max(px(1.))),
+                None,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let height = if lines.is_empty() {
+            line_height
+        } else {
+            lines.iter().map(|l| l.size(line_height).height).sum()
+        };
+        (lines, height)
+    }
+}
+
 impl Element for TextField {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Vec<WrappedLine>;
     type PrepaintState = Option<TextFieldState>;
 
     fn id(&self) -> Option<ElementId> {
@@ -637,17 +671,11 @@ impl Element for TextField {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let input = self.input.read(cx);
+        let (lines, height) = self.shape(window, cx);
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.).into();
-        // Height comes from the previous frame's shaping; prepaint updates it
-        // and requests a re-layout when it changes.
-        style.size.height = if input.last_height > px(0.) {
-            input.last_height.into()
-        } else {
-            window.line_height().into()
-        };
-        (window.request_layout(style, [], cx), ())
+        style.size.height = height.into();
+        (window.request_layout(style, [], cx), lines)
     }
 
     fn prepaint(
@@ -655,53 +683,19 @@ impl Element for TextField {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
         let line_height = window.line_height();
-        let (lines, height) = {
-            let input = self.input.read(cx);
-            let style = window.text_style();
-            let base = gpui::TextRun {
-                len: input.content.len(),
-                font: style.font(),
-                color: self.theme.text.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let runs = input.runs(base);
-            let font_size = style.font_size.to_pixels(window.rem_size());
-            let lines: Vec<WrappedLine> = window
-                .text_system()
-                .shape_text(
-                    SharedString::from(input.content.clone()),
-                    font_size,
-                    &runs,
-                    input.wrap_width.map(|w| w.max(px(1.))),
-                    None,
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let height = if lines.is_empty() {
-                line_height
-            } else {
-                lines.iter().map(|l| l.size(line_height).height).sum()
-            };
-            (lines, height)
-        };
         let selection_bg: Hsla = self.theme.selection.into();
-        self.input.update(cx, |input, cx| {
+        self.input.update(cx, |input, _| {
             input.selection_bg = selection_bg;
             input.last_line_height = line_height;
-            if input.last_height != height {
-                input.last_height = height;
-                cx.notify();
-            }
         });
-        Some(TextFieldState { lines })
+        Some(TextFieldState {
+            lines: std::mem::take(request_layout),
+        })
     }
 
     fn paint(
