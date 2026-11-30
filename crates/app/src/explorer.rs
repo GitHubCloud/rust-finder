@@ -18,6 +18,7 @@ use gpui::{
 
 use crate::{
     history::History,
+    icons::{IconCache, IconKey, INSPECTOR_ICON, ROW_ICON},
     selection::{SelectModifiers, Selection},
     text_input::{TextInput, TextInputEvent},
     theme::{self, Theme},
@@ -156,6 +157,9 @@ pub struct Explorer {
     search_generation: u64,
     /// Pending debounce timer for the search.
     search_task: Option<Task<()>>,
+
+    /// System file icons, loaded in the background.
+    icons: Rc<IconCache>,
 }
 
 impl Explorer {
@@ -218,6 +222,7 @@ impl Explorer {
             search_hits: None,
             search_generation: 0,
             search_task: None,
+            icons: Rc::new(IconCache::new()),
         };
         this.load_dir(start, cx);
         this
@@ -1391,6 +1396,11 @@ impl Explorer {
             (index, r.input.clone())
         });
         let search_hits = self.search_hits.clone();
+        let icons = Rc::clone(&self.icons);
+        for entry in self.entries.iter() {
+            let key = IconKey::for_entry(entry);
+            icons.ensure_loaded(key, ROW_ICON, entry.path.clone(), cx);
+        }
         let name_width = name_column_width(window.viewport_size().width);
         // The rename field wraps to the Name column, like Finder, instead of
         // spilling into the columns to its right.
@@ -1430,9 +1440,6 @@ impl Explorer {
             _ => list(self.list_state.clone(), move |index, _window, _cx| {
                 let is_selected = selection.contains(index);
                 let is_cursor = selection.cursor() == Some(index) && !is_selected;
-                let is_dir = entries
-                    .get(index)
-                    .is_some_and(|e| e.kind == EntryKind::Directory);
                 let this_click = this.clone();
                 let this_menu = this.clone();
                 let this_press = this.clone();
@@ -1509,7 +1516,12 @@ impl Explorer {
                         this_click
                             .update(cx, |this, cx| this.on_row_click(index, event, window, cx));
                     })
-                    .child(row_icon(is_dir, is_selected, &theme))
+                    .child(row_icon(
+                        &entries[index],
+                        icons.get(&IconKey::for_entry(&entries[index]), ROW_ICON),
+                        is_selected,
+                        &theme,
+                    ))
                     .child(name_cell)
                     .child(row_size(&entries[index], is_selected, &theme))
                     .child(row_kind(&entries[index], is_selected, &theme))
@@ -1600,11 +1612,13 @@ impl Explorer {
             .text_xs()
             .border_b_1()
             .border_color(t.border)
-            .child(
-                div()
-                    .flex_1()
-                    .child(column("col-name", "Name", SortKey::Name, None, false)),
-            )
+            .child(div().flex_1().pl(px(ROW_ICON_SIZE + 12.0)).child(column(
+                "col-name",
+                "Name",
+                SortKey::Name,
+                None,
+                false,
+            )))
             .child(column(
                 "col-size",
                 "Size",
@@ -1629,11 +1643,22 @@ impl Explorer {
     }
 
     fn render_inspector(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // Kick off a background count for a selected folder if we don't have one.
-        if let Some(e) = self
+        let selected_entry = self
             .selection
             .single()
-            .and_then(|i| self.entries.get(i))
+            .and_then(|i| self.entries.get(i).cloned());
+        if let Some(e) = &selected_entry {
+            let key = IconKey::for_entry(e);
+            self.icons
+                .clone()
+                .ensure_loaded(key, INSPECTOR_ICON, e.path.clone(), cx);
+        }
+        let big_icon = selected_entry
+            .as_ref()
+            .and_then(|e| self.icons.get(&IconKey::for_entry(e), INSPECTOR_ICON));
+        // Kick off a background count for a selected folder if we don't have one.
+        if let Some(e) = selected_entry
+            .as_ref()
             .filter(|e| e.kind == EntryKind::Directory)
         {
             let path = e.path.clone();
@@ -1666,6 +1691,15 @@ impl Explorer {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .py(px(8.0))
+                            .when_some(big_icon, |el, image| {
+                                el.child(gpui::img(image).size(px(64.0)))
+                            }),
+                    )
                     .child(
                         div()
                             .text_base()
@@ -1881,21 +1915,38 @@ impl Explorer {
 
 // ---- row pieces ---------------------------------------------------------------
 
-fn row_icon(is_dir: bool, is_selected: bool, t: &Theme) -> AnyElement {
-    div()
-        .w(px(14.0))
+/// On-screen size of a row icon. Icons are rendered at 2x for crispness.
+const ROW_ICON_SIZE: f32 = 16.0;
+
+/// Row icon: the system icon once loaded, a plain glyph until then.
+fn row_icon(
+    e: &FileEntry,
+    icon: Option<std::sync::Arc<gpui::RenderImage>>,
+    is_selected: bool,
+    t: &Theme,
+) -> AnyElement {
+    let is_dir = e.kind == EntryKind::Directory;
+    let slot = div()
+        .w(px(ROW_ICON_SIZE))
         .flex()
         .justify_center()
-        .text_xs()
-        .text_color(if is_dir {
-            t.accent
-        } else if is_selected {
-            t.on_selection
-        } else {
-            t.secondary_text
-        })
-        .child(if is_dir { "▸" } else { "·" })
-        .into_any_element()
+        .items_center();
+    match icon {
+        Some(image) => slot
+            .child(gpui::img(image).size(px(ROW_ICON_SIZE)).flex_shrink_0())
+            .into_any_element(),
+        None => slot
+            .text_xs()
+            .text_color(if is_dir {
+                t.accent
+            } else if is_selected {
+                t.on_selection
+            } else {
+                t.secondary_text
+            })
+            .child(if is_dir { "▸" } else { "·" })
+            .into_any_element(),
+    }
 }
 
 /// Width available to the Name column for a window of `viewport_width`.

@@ -8,6 +8,7 @@
 
 mod explorer;
 mod history;
+mod icons;
 mod selection;
 mod text_input;
 mod theme;
