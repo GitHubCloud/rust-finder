@@ -10,10 +10,10 @@
 use std::ops::Range;
 
 use gpui::{
-    div, point, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, Context, Element,
-    ElementId, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, InspectorElementId, Pixels, ShapedLine, SharedString, UTF16Selection,
-    UnderlineStyle, Window,
+    div, point, prelude::*, px, App, Bounds, ClipboardItem, Context, Element, ElementId,
+    ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
+    Hsla, InspectorElementId, Pixels, Point, SharedString, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -42,8 +42,19 @@ pub struct TextInput {
     /// Set by [`clear`](Self::clear): tell the platform input handler its
     /// text changed, from the next render where we have a window.
     needs_sync: bool,
-    last_layout: Option<ShapedLine>,
+    /// Last shaped, wrapped layout (one entry per hard line break).
+    last_lines: Option<Vec<WrappedLine>>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Wrap text to this width (rename fields wrap like Finder's); `None`
+    /// shapes a single unbounded line.
+    wrap_width: Option<Pixels>,
+    /// Height of the last wrapped layout; drives the element's requested
+    /// height one frame later, so a growing rename box re-lays out its row.
+    last_height: Pixels,
+    /// Line height used for the last layout (mouse hit-testing needs it).
+    last_line_height: Pixels,
+    /// Background colour for the selection highlight.
+    selection_bg: Hsla,
 }
 
 impl TextInput {
@@ -58,8 +69,12 @@ impl TextInput {
             selection_reversed: false,
             marked_range: None,
             needs_sync: false,
-            last_layout: None,
+            last_lines: None,
             last_bounds: None,
+            wrap_width: None,
+            last_height: px(0.),
+            last_line_height: px(0.),
+            selection_bg: gpui::rgb(0x0a84ff).into(),
         }
     }
 
@@ -305,12 +320,77 @@ impl TextInput {
         }
     }
 
-    fn index_for_mouse_position(&self, position: gpui::Point<Pixels>) -> usize {
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
-        else {
+    /// Enable/disable wrapping (rename fields wrap so a long name never
+    /// spills into neighbouring columns).
+    pub fn set_wrap_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
+        if self.wrap_width != width {
+            self.wrap_width = width;
+            cx.notify();
+        }
+    }
+
+    fn index_for_mouse_position(
+        &self,
+        position: gpui::Point<Pixels>,
+        line_height: Pixels,
+    ) -> usize {
+        let Some(bounds) = self.last_bounds.as_ref() else {
             return 0;
         };
-        line.closest_index_for_x(position.x - bounds.left())
+        let Some(lines) = self.last_lines.as_ref() else {
+            return 0;
+        };
+        let local = position - bounds.origin;
+        let mut y_offset = px(0.);
+        for line in lines {
+            let h = line.size(line_height).height;
+            if local.y < y_offset + h {
+                let p = local - point(px(0.), y_offset);
+                return match line.closest_index_for_position(p, line_height) {
+                    Ok(i) | Err(i) => i.min(self.content.len()),
+                };
+            }
+            y_offset += h;
+        }
+        self.content.len()
+    }
+
+    /// Text runs with the selection highlighted and the in-progress IME
+    /// composition underlined, split at the relevant boundaries.
+    fn runs(&self, base: gpui::TextRun) -> Vec<gpui::TextRun> {
+        let mut bounds = vec![0, self.content.len()];
+        if !self.selected_range.is_empty() {
+            bounds.extend([self.selected_range.start, self.selected_range.end]);
+        }
+        if let Some(m) = &self.marked_range {
+            bounds.extend([m.start, m.end]);
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        bounds
+            .windows(2)
+            .filter(|w| w[0] < w[1])
+            .map(|w| {
+                let (start, end) = (w[0], w[1]);
+                let selected = !self.selected_range.is_empty()
+                    && self.selected_range.start <= start
+                    && end <= self.selected_range.end;
+                let marked = self
+                    .marked_range
+                    .as_ref()
+                    .is_some_and(|m| m.start <= start && end <= m.end);
+                gpui::TextRun {
+                    len: end - start,
+                    background_color: selected.then_some(self.selection_bg),
+                    underline: marked.then(|| UnderlineStyle {
+                        color: Some(base.color),
+                        thickness: px(1.0),
+                        wavy: false,
+                    }),
+                    ..base.clone()
+                }
+            })
+            .collect()
     }
 }
 
@@ -445,12 +525,8 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let local = self.last_bounds?.localize(&point)?;
-        let line = self.last_layout.as_ref()?;
-        if line.text != self.content {
-            return None;
-        }
-        Some(self.offset_to_utf16(line.closest_index_for_x(local.x)))
+        let _ = self.last_bounds?;
+        Some(self.offset_to_utf16(self.index_for_mouse_position(point, self.last_line_height)))
     }
 
     fn bounds_for_range(
@@ -460,14 +536,32 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let line = self.last_layout.as_ref()?;
-        if line.text != self.content {
-            return None;
-        }
+        let lines = self.last_lines.as_ref()?;
+        let line_height = self.last_line_height;
         let range = self.range_from_utf16(&range_utf16);
+        // Locate the start and end of the range across wrapped lines.
+        let mut origin_y = px(0.);
+        let mut start: Option<Point<Pixels>> = None;
+        let mut end: Option<Point<Pixels>> = None;
+        for line in lines {
+            let h = line.size(line_height).height;
+            if start.is_none() {
+                if let Some(p) = line.position_for_index(range.start, line_height) {
+                    start = Some(p + point(px(0.), origin_y));
+                }
+            }
+            if end.is_none() {
+                if let Some(p) = line.position_for_index(range.end, line_height) {
+                    end = Some(p + point(px(0.), origin_y));
+                }
+            }
+            origin_y += h;
+        }
+        let start = start.unwrap_or_default();
+        let end = end.unwrap_or_else(|| start + point(px(0.), line_height));
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
+            bounds.origin + start,
+            bounds.origin + point(end.x, start.y + line_height),
         ))
     }
 }
@@ -520,9 +614,13 @@ struct TextField {
     theme: Theme,
 }
 
+struct TextFieldState {
+    lines: Vec<WrappedLine>,
+}
+
 impl Element for TextField {
     type RequestLayoutState = ();
-    type PrepaintState = Option<ShapedLine>;
+    type PrepaintState = Option<TextFieldState>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -539,9 +637,16 @@ impl Element for TextField {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let input = self.input.read(cx);
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.).into();
-        style.size.height = window.line_height().into();
+        // Height comes from the previous frame's shaping; prepaint updates it
+        // and requests a re-layout when it changes.
+        style.size.height = if input.last_height > px(0.) {
+            input.last_height.into()
+        } else {
+            window.line_height().into()
+        };
         (window.request_layout(style, [], cx), ())
     }
 
@@ -554,49 +659,49 @@ impl Element for TextField {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let input = self.input.read(cx);
-        let style = window.text_style();
-        let run = gpui::TextRun {
-            len: input.content.len(),
-            font: style.font(),
-            color: self.theme.text.into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        let line_height = window.line_height();
+        let (lines, height) = {
+            let input = self.input.read(cx);
+            let style = window.text_style();
+            let base = gpui::TextRun {
+                len: input.content.len(),
+                font: style.font(),
+                color: self.theme.text.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let runs = input.runs(base);
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let lines: Vec<WrappedLine> = window
+                .text_system()
+                .shape_text(
+                    SharedString::from(input.content.clone()),
+                    font_size,
+                    &runs,
+                    input.wrap_width.map(|w| w.max(px(1.))),
+                    None,
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let height = if lines.is_empty() {
+                line_height
+            } else {
+                lines.iter().map(|l| l.size(line_height).height).sum()
+            };
+            (lines, height)
         };
-        // Underline the in-progress IME composition, if any.
-        let runs = match &input.marked_range {
-            Some(m) => vec![
-                gpui::TextRun {
-                    len: m.start,
-                    ..run.clone()
-                },
-                gpui::TextRun {
-                    len: m.end - m.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                gpui::TextRun {
-                    len: input.content.len() - m.end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect(),
-            None => vec![run],
-        };
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        Some(window.text_system().shape_line(
-            SharedString::from(input.content.clone()),
-            font_size,
-            &runs,
-            None,
-        ))
+        let selection_bg: Hsla = self.theme.selection.into();
+        self.input.update(cx, |input, cx| {
+            input.selection_bg = selection_bg;
+            input.last_line_height = line_height;
+            if input.last_height != height {
+                input.last_height = height;
+                cx.notify();
+            }
+        });
+        Some(TextFieldState { lines })
     }
 
     fn paint(
@@ -616,52 +721,49 @@ impl Element for TextField {
             cx,
         );
 
-        let Some(line) = prepaint.take() else { return };
-        let (selected_range, cursor, marked) = {
+        let Some(state) = prepaint.take() else { return };
+        let TextFieldState { lines } = state;
+        let line_height = window.line_height();
+        let (cursor, marked) = {
             let input = self.input.read(cx);
-            (
-                input.selected_range.clone(),
-                input.cursor_offset(),
-                input.marked_range.is_some(),
-            )
+            (input.cursor_offset(), input.marked_range.is_some())
         };
 
-        // Selection highlight.
-        if !selected_range.is_empty() {
-            let x0 = line.x_for_index(selected_range.start);
-            let x1 = line.x_for_index(selected_range.end);
-            window.paint_quad(gpui::fill(
-                Bounds::from_corners(
-                    point(bounds.left() + x0, bounds.top()),
-                    point(bounds.left() + x1, bounds.bottom()),
-                ),
-                self.theme.selection,
-            ));
+        // Selection highlight first (under the glyphs), then the text, per
+        // wrapped line.
+        let mut origin_y = px(0.);
+        for line in &lines {
+            let h = line.size(line_height).height;
+            let origin = point(bounds.left(), bounds.top() + origin_y);
+            line.paint_background(origin, line_height, gpui::TextAlign::Left, None, window, cx)
+                .ok();
+            line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx)
+                .ok();
+            origin_y += h;
         }
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .ok();
 
         // Cursor (only while focused, and not during IME composition).
         if focus_handle.is_focused(window) && !marked {
-            let x = line.x_for_index(cursor);
-            window.paint_quad(gpui::fill(
-                Bounds::from_corners(
-                    point(bounds.left() + x, bounds.top()),
-                    point(bounds.left() + x + px(1.5), bounds.bottom()),
-                ),
-                self.theme.text,
-            ));
+            let mut origin_y = px(0.);
+            for line in &lines {
+                let h = line.size(line_height).height;
+                if let Some(p) = line.position_for_index(cursor, line_height) {
+                    let top = bounds.top() + origin_y + p.y;
+                    window.paint_quad(gpui::fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + p.x, top),
+                            point(bounds.left() + p.x + px(1.5), top + line_height),
+                        ),
+                        self.theme.text,
+                    ));
+                    break;
+                }
+                origin_y += h;
+            }
         }
 
         self.input.update(cx, |input, _| {
-            input.last_layout = Some(line);
+            input.last_lines = Some(lines);
             input.last_bounds = Some(bounds);
         });
     }
@@ -670,12 +772,12 @@ impl Element for TextField {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
-        // Focus listeners are per-frame: register on every render, the way
-        // Zed does. Report focus loss so the owner can finish the edit.
         if self.needs_sync {
             self.needs_sync = false;
             window.notify_text_input_changed(&self.focus_handle);
         }
+        // Focus listeners are per-frame: register on every render, the way
+        // Zed does. Report focus loss so the owner can finish the edit.
         let handle = self.focus_handle.clone();
         let this = cx.entity();
         window
@@ -693,7 +795,9 @@ impl Render for TextInput {
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window, cx);
-                    this.move_to(this.index_for_mouse_position(event.position), window, cx);
+                    let line_height = this.last_line_height;
+                    let index = this.index_for_mouse_position(event.position, line_height);
+                    this.move_to(index, window, cx);
                 }),
             )
             .size_full()
@@ -705,11 +809,6 @@ impl Render for TextInput {
             })
             .into_any_element()
     }
-}
-
-#[allow(dead_code)]
-fn _assert_into_element(x: AnyElement) -> gpui::AnyElement {
-    x
 }
 
 #[cfg(test)]

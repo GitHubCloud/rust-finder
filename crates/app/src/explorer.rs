@@ -1392,6 +1392,12 @@ impl Explorer {
         });
         let search_hits = self.search_hits.clone();
         let name_width = name_column_width(window.viewport_size().width);
+        // The rename field wraps to the Name column, like Finder, instead of
+        // spilling into the columns to its right.
+        let wrap_width = px((name_width - 28.0).max(80.0));
+        if let Some((_, input)) = &rename {
+            input.update(cx, |input, cx| input.set_wrap_width(Some(wrap_width), cx));
+        }
         let cut_paths: Rc<Vec<PathBuf>> = Rc::new(
             self.clipboard
                 .as_ref()
@@ -1436,7 +1442,8 @@ impl Explorer {
                     Some((i, input)) if *i == index => div()
                         .flex_1()
                         .min_w_0()
-                        .h(px(22.0))
+                        .min_h(px(22.0))
+                        .py(px(3.0))
                         .px_1()
                         .rounded_sm()
                         .border_1()
@@ -1457,9 +1464,12 @@ impl Explorer {
                         name_width,
                     ),
                 };
+                let is_renaming = matches!(&rename, Some((i, _)) if *i == index);
                 div()
                     .id(ElementId::Integer(index as u64))
-                    .h(px(ROW_HEIGHT))
+                    // A row being renamed grows to fit the wrapped field.
+                    .when(is_renaming, |el| el.min_h(px(ROW_HEIGHT)))
+                    .when(!is_renaming, |el| el.h(px(ROW_HEIGHT)))
                     .w_full()
                     .flex()
                     .items_center()
