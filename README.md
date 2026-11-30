@@ -2,7 +2,7 @@
 
 一个用 **Rust + GPUI** 从零打造的 macOS 文件管理器，定位类似 Windows Explorer：界面干净清爽，操作便捷人性。
 
-> 状态：**M3 完成**（文件操作、右键菜单、行内重命名）。项目处于早期开发阶段，详见 [工作计划](PLAN.md)。
+> 状态：**M4 完成**（排序、系统图标、图标视图、搜索、检查器）。项目处于早期开发阶段，详见 [工作计划](PLAN.md)。
 
 ![Rust](https://img.shields.io/badge/rust-1.100-000000?logo=rust) ![Platform](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple) ![GPUI](https://img.shields.io/badge/GPUI-zed%40b47d928-blue)
 
@@ -33,7 +33,7 @@
 
 ## 功能
 
-### 已实现（M1 – M3）
+### 已实现（M1 – M4）
 
 | 功能 | 说明 |
 |---|---|
@@ -60,11 +60,17 @@
 | 右键菜单 | 条目菜单：打开 / 重命名 / 复制副本 / 拷贝 / 剪切 / 粘贴 / 新建文件夹 / 移到废纸篓；空白处菜单：新建文件夹 / 粘贴 / 全选。点击外部或 `Esc` 关闭 |
 | 操作反馈 | 状态栏居中显示结果（蓝色）或错误（红色），4 秒后消失；操作产生的条目自动选中 |
 
+| 列排序 | 点表头 Name / Size / Kind / Date Modified 切换排序与方向；文件夹始终在前；选中项跟随条目 |
+| 系统图标 | `NSWorkspace` 取系统图标（`explorer-platform` crate），后台加载并缓存；列表 16px、检查器 64px、网格 48px |
+| 图标视图 | `⌘1` 列表 / `⌘2` 网格（工具栏也可切换），`⌘+` / `⌘-` 缩放；网格中 `←→` 移一格、`↑↓` 移一行 |
+| 递归搜索 | `⌘F` 聚焦搜索框；多线程遍历（尊重 `.gitignore`，跳过 `node_modules`/`target` 等缓存目录）；模糊匹配，按相关度排序，结果显示相对路径；`Esc` 清空 |
+| 检查器 | 大图标、种类、大小 / 文件夹条目数（后台计数）、修改时间、权限（`rw-r--r-- (644)`）、位置；多选显示数量与总大小 |
+| 长文件名 | 列表中段省略并 hover 显示全名；重命名框自动换行、行高自适应 |
+
 ### 规划中
 
 | 里程碑 | 功能 |
 |---|---|
-| **M4 视图与搜索** | 列排序、图标视图（缩放可调）、系统文件图标 + 缓存、递归模糊搜索、`⌘⇧.` 显示隐藏文件、检查器完整元数据 |
 | **M5 拖拽与打磨** | 内部拖拽移动 / 复制、与 Finder 互通拖入拖出、hover / 选中动画、强调色 token 化、快捷键总览 |
 | **M6 发布** | `.app` 打包、签名、性能与崩溃场景排查、分发 DMG |
 | **v0.2+** | 分栏（Miller columns）视图、标签页、多窗口、空格 Quick Look、压缩 / 解压、批量重命名、收藏 / 标签 / 智能文件夹、撤销 / 重做 |
@@ -190,18 +196,20 @@ file-explorer/
 ├── crates/
 │   ├── core/                  # explorer-core：纯逻辑，无 UI 依赖
 │   │   └── src/{lib,ops}.rs  #   FileEntry、read_dir、sort、format_size、format_modified；ops：重命名/复制/移动/副本/新建/废纸篓
-│   └── app/                   # explorer-app：GPUI 入口与视图
+│   ├── platform/               # explorer-platform：macOS 桥接（NSWorkspace 图标），隔离 objc 调用
+│   └── app/                    # explorer-app：GPUI 入口与视图
 │       └── src/
 │           ├── main.rs        #   入口：创建窗口
 │           ├── explorer.rs    #   主视图：状态、异步加载、导航、选择、文件操作、右键菜单、渲染
-│           ├── text_input.rs  #   单行文本输入（IME、选择、光标），用于行内重命名
+│           ├── text_input.rs  #   文本输入（IME、选择、光标、换行），用于重命名与搜索框
+│           ├── icons.rs       #   系统图标缓存（按文件夹/扩展名/路径 + 尺寸）
 │           ├── selection.rs   #   选择集逻辑（纯逻辑，带测试）
 │           ├── history.rs     #   前进 / 后退栈（纯逻辑，带测试）
 │           └── theme.rs       #   设计 token（颜色、字体），跟随系统外观
 └── target/                    # 构建产物（gitignore）
 ```
 
-后续将新增 `crates/platform`（macOS 桥接：系统图标、废纸篓、Quick Look、Finder 拖拽协议），把 objc 调用隔离在 UI 代码之外。
+`crates/platform` 承载所有 objc/AppKit 调用（目前是系统图标，后续 Quick Look、Finder 拖拽协议也放这里），UI 代码只碰纯 Rust 类型。
 
 ---
 
@@ -224,7 +232,9 @@ file-explorer/
 | 文件监听 | `notify`（已引入） |
 | 移到废纸篓 | `trash`（已引入） |
 | 模糊搜索 | `nucleo-matcher` |
-| macOS 桥接 | `objc2` + `objc2-foundation` + `objc2-app-kit` |
+| macOS 桥接 | `objc2` + `objc2-foundation` + `objc2-app-kit`（已引入） |
+| 模糊匹配 | `fuzzy-matcher`（已引入） |
+| 并行目录遍历 | `ignore`（已引入） |
 | 时间格式化 | `chrono`（已引入） |
 
 ---
@@ -238,8 +248,8 @@ file-explorer/
 | M1 | 骨架跑起来：窗口、三栏布局、渲染 HOME | ✅ 完成 |
 | M2 | 导航与选择 | ✅ 完成 |
 | M3 | 文件操作 | ✅ 完成 |
-| M4 | 视图与搜索 | ⏳ 下一步 |
-| M5 | 拖拽与打磨 | ⬜ |
+| M4 | 视图与搜索 | ✅ 完成 |
+| M5 | 拖拽与打磨 | ⏳ 下一步 |
 | M6 | v0.1 发布 | ⬜ |
 
 ---
