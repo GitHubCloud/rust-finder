@@ -1194,7 +1194,34 @@ impl Explorer {
 
     /// Re-read `current_dir` quietly (no "Loading" state), restoring the
     /// cursor and selection for entries that still exist.
+    /// Re-read every cached ancestor column in place (old rows stay visible
+    /// until the new listing arrives), so drops into a parent folder show up
+    /// immediately.
+    fn refresh_column_cache(&mut self, cx: &mut Context<Self>) {
+        let dirs: Vec<PathBuf> = self.column_cache.keys().cloned().collect();
+        let show_hidden = self.show_hidden;
+        let (key, order) = self.sort;
+        for dir in dirs {
+            let dir_bg = dir.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move { read_dir(&dir_bg, show_hidden) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if let Ok(mut entries) = result {
+                        sort_entries_by(&mut entries, key, order);
+                        this.column_cache.insert(dir, Rc::new(entries));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.refresh_column_cache(cx);
         if self.is_searching() {
             self.search_generation += 1;
             let generation = self.search_generation;
