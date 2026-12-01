@@ -45,7 +45,12 @@ const GRID_CELL_MAX: f32 = 180.0;
 enum ViewMode {
     List,
     Grid,
+    /// Miller columns (Finder's ⌘3): one column per folder along the path.
+    Column,
 }
+
+/// Width of one column in the column view.
+const COLUMN_WIDTH: f32 = 260.0;
 
 /// What is being dragged inside the app: the selected entries (or the one
 /// row the drag started on, if it was not selected).
@@ -237,6 +242,13 @@ pub struct Explorer {
     settings_anchor: Option<Point<Pixels>>,
     /// Two-finger swipe in progress: accumulated (dx, dy) in pixels.
     swipe: Option<(f32, f32)>,
+    /// Column view: the folder the columns start from. Navigating to a
+    /// folder outside it moves the root.
+    column_root: PathBuf,
+    /// Listings of the ancestor columns (the active column uses `entries`).
+    column_cache: HashMap<PathBuf, Rc<Vec<FileEntry>>>,
+    /// Scroll state per ancestor column.
+    column_scroll: HashMap<PathBuf, ListState>,
 }
 
 /// A horizontal two-finger swipe navigates history once it exceeds this
@@ -320,6 +332,9 @@ impl Explorer {
             config,
             settings_anchor: None,
             swipe: None,
+            column_root: start.clone(),
+            column_cache: HashMap::new(),
+            column_scroll: HashMap::new(),
         };
         this.load_dir(start, cx);
         this
@@ -1278,7 +1293,7 @@ impl Explorer {
     fn reveal_cursor(&self) {
         if let Some(cursor) = self.selection.cursor() {
             match self.view_mode {
-                ViewMode::List => self.list_state.scroll_to_reveal_item(cursor),
+                ViewMode::List | ViewMode::Column => self.list_state.scroll_to_reveal_item(cursor),
                 ViewMode::Grid => self
                     .grid_state
                     .scroll_to_reveal_item(cursor / self.grid_columns.max(1)),
@@ -1325,6 +1340,406 @@ impl Explorer {
                 }
             }
             TouchPhase::Cancelled => self.swipe = None,
+        }
+    }
+
+    /// Column view's ←: go to the parent folder and select the folder we
+    /// just left.
+    fn go_up_selecting_self(&mut self, cx: &mut Context<Self>) {
+        if let Some(parent) = self.current_dir.parent().map(PathBuf::from) {
+            let me = self.current_dir.clone();
+            self.navigate(parent, cx);
+            self.pending_select = vec![me];
+        }
+    }
+
+    // ---- column view -------------------------------------------------------
+
+    /// Ancestor folders from `column_root` (inclusive) down to the parent of
+    /// `current_dir`. Empty when the current folder is the root itself.
+    fn column_ancestors(&self) -> Vec<PathBuf> {
+        if let Ok(rel) = self.current_dir.strip_prefix(&self.column_root) {
+            let mut acc = self.column_root.clone();
+            let mut out = Vec::new();
+            for comp in rel.components() {
+                acc.push(comp);
+                if acc == self.current_dir {
+                    break;
+                }
+                out.push(acc.clone());
+            }
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Make sure the listing of `dir` is cached for an ancestor column.
+    fn ensure_column_cached(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.column_cache.contains_key(&dir) {
+            return;
+        }
+        let show_hidden = self.show_hidden;
+        let (key, order) = self.sort;
+        self.column_cache.insert(dir.clone(), Rc::new(Vec::new()));
+        let dir_bg = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { read_dir(&dir_bg, show_hidden) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Ok(mut entries) = result {
+                    sort_entries_by(&mut entries, key, order);
+                    this.column_cache.insert(dir, Rc::new(entries));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Render the Miller columns: ancestors, then the active column.
+    fn render_columns(
+        &mut self,
+        t: &Theme,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Keep the root sensible when we navigated outside it.
+        if !self.current_dir.starts_with(&self.column_root) {
+            self.column_root = self.current_dir.clone();
+            self.column_cache.clear();
+            self.column_scroll.clear();
+        }
+        let ancestors = self.column_ancestors();
+        for dir in &ancestors {
+            if !self.column_cache.contains_key(dir) {
+                self.ensure_column_cached(dir.clone(), cx);
+            }
+            self.column_scroll
+                .entry(dir.clone())
+                .or_insert_with(|| ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)));
+        }
+
+        let this = cx.entity();
+        let mut columns: Vec<AnyElement> = Vec::with_capacity(ancestors.len() + 1);
+
+        // Ancestor columns: highlight the folder that leads to the next column.
+        let mut chain = ancestors.to_vec();
+        chain.push(self.current_dir.clone());
+        for (i, dir) in ancestors.iter().enumerate() {
+            let next = chain[i + 1].clone();
+            let entries = self.column_cache.get(dir).cloned().unwrap_or_default();
+            let theme = t.clone();
+            let this_click = this.clone();
+            let this_menu = this.clone();
+            let this_drag = this.clone();
+            let scroll = self
+                .column_scroll
+                .get(dir)
+                .cloned()
+                .unwrap_or_else(|| ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT)));
+            let len = entries.len();
+            scroll.reset_with_uniform_height(len, px(ROW_HEIGHT));
+            let icons = Rc::clone(&self.icons);
+            for entry in entries.iter() {
+                let key = IconKey::for_entry(entry);
+                icons.ensure_loaded(key, ROW_ICON, entry.path.clone(), cx);
+            }
+            let dir_clone = dir.clone();
+            columns.push(
+                div()
+                    .id(ElementId::NamedInteger("column".into(), path_hash(dir)))
+                    .w(px(COLUMN_WIDTH))
+                    .flex_shrink_0()
+                    .h_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_r_1()
+                    .border_color(t.border)
+                    .child(
+                        uniform_list(
+                            ElementId::NamedInteger("column-list".into(), path_hash(dir)),
+                            len,
+                            move |range, _window, _cx| {
+                                range
+                                    .map(|index| {
+                                        let entry = &entries[index];
+                                        let on_path = entry.path == next;
+                                        let is_dir = entry.kind == EntryKind::Directory;
+                                        let icon = icons.get(&IconKey::for_entry(entry), ROW_ICON);
+                                        let this_click = this_click.clone();
+                                        let this_menu = this_menu.clone();
+                                        let this_drag = this_drag.clone();
+                                        let (payload, drop_target) =
+                                            drag_for(index, &entries, &Selection::default());
+                                        let entry_path = entry.path.clone();
+                                        let entry_path_rc = entry_path.clone();
+                                        let entry_dir = entry_dir_is_dir(entry);
+                                        attach_drag(
+                                            div(),
+                                            ElementId::NamedInteger(
+                                                "column-row".into(),
+                                                path_hash(&entry.path),
+                                            ),
+                                            payload,
+                                            drop_target,
+                                            this_drag,
+                                            &theme,
+                                        )
+                                        .h(px(ROW_HEIGHT))
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .px_3()
+                                        .gap_2()
+                                        .rounded_sm()
+                                        .bg(if on_path {
+                                            theme.selection
+                                        } else {
+                                            theme.background
+                                        })
+                                        .when(!on_path, |el| {
+                                            el.hover(move |s: StyleRefinement| s.bg(theme.hover))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            move |event, window, cx| {
+                                                this_menu.update(cx, |this, cx| {
+                                                    this.column_navigate_to(
+                                                        entry_path_rc.clone(),
+                                                        entry_dir,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    let _ = event;
+                                                });
+                                            },
+                                        )
+                                        .on_click(move |_e, window, cx| {
+                                            this_click.update(cx, |this, cx| {
+                                                this.column_navigate_to(
+                                                    entry_path.clone(),
+                                                    entry_dir,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                        })
+                                        .child(row_icon(entry, icon, on_path, &theme))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_color(if on_path {
+                                                    theme.on_selection
+                                                } else {
+                                                    theme.text
+                                                })
+                                                .child(SharedString::from(entry.name.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if on_path {
+                                                    theme.on_selection
+                                                } else {
+                                                    theme.secondary_text
+                                                })
+                                                .child(if is_dir { "›" } else { "" }),
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .flex_1()
+                        .min_h_0(),
+                    )
+                    .into_any_element(),
+            );
+            let _ = dir_clone;
+        }
+
+        // Active column: the regular list rows, reusing `entries`/`selection`.
+        let entries = Rc::clone(&self.entries);
+        let selection = self.selection.clone();
+        let theme = t.clone();
+        let icons = Rc::clone(&self.icons);
+        let cut_paths: Rc<Vec<PathBuf>> = Rc::new(
+            self.clipboard
+                .as_ref()
+                .filter(|c| c.op == ClipOp::Cut)
+                .map(|c| c.paths.clone())
+                .unwrap_or_default(),
+        );
+        let rename = self.rename.as_ref().map(|r| {
+            let index = self
+                .entries
+                .iter()
+                .position(|e| e.path == r.path)
+                .unwrap_or(usize::MAX);
+            (index, r.input.clone())
+        });
+        let name_width = COLUMN_WIDTH - 60.0;
+        if let Some((_, input)) = &rename {
+            input.update(cx, |input, cx| {
+                input.set_wrap_width(Some(px(name_width)), cx)
+            });
+        }
+        let loading = self.load_state == LoadState::Loading;
+        let failed = matches!(self.load_state, LoadState::Failed(_));
+        let this_row = this.clone();
+        let active: AnyElement = if failed {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(t.danger)
+                        .child(tr!("Could not open this folder", "无法打开此文件夹")),
+                )
+                .into_any_element()
+        } else {
+            list(self.list_state.clone(), move |index, _window, _cx| {
+                let is_selected = selection.contains(index);
+                let is_cursor = selection.cursor() == Some(index) && !is_selected;
+                let is_cut = cut_paths.contains(&entries[index].path);
+                let this_click = this_row.clone();
+                let this_press = this_row.clone();
+                let pressed_path = entries[index].path.clone();
+                let (payload, drop_target) = drag_for(index, &entries, &selection);
+                let this_drag = this_row.clone();
+                let name_cell: AnyElement = match &rename {
+                    Some((i, input)) if *i == index => div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(22.0))
+                        .py(px(3.0))
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.accent)
+                        .bg(theme.background)
+                        .text_color(theme.text)
+                        .child(input.clone())
+                        .into_any_element(),
+                    _ => row_name(
+                        &entries[index],
+                        None,
+                        is_selected,
+                        is_cut,
+                        &theme,
+                        name_width,
+                    ),
+                };
+                attach_drag(
+                    div(),
+                    ElementId::Integer(index as u64),
+                    payload,
+                    drop_target,
+                    this_drag,
+                    &theme,
+                )
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .flex()
+                .items_center()
+                .px_3()
+                .gap_2()
+                .rounded_sm()
+                .bg(if is_selected {
+                    theme.selection
+                } else {
+                    theme.background
+                })
+                .when(is_cursor, |el| {
+                    el.border_1().border_color(theme.cursor_ring)
+                })
+                .when(!is_selected, |el| {
+                    el.hover(move |s: StyleRefinement| s.bg(theme.hover))
+                })
+                .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
+                    cx.stop_propagation();
+                    this_press.update(cx, |this, cx| {
+                        let renaming_other =
+                            this.rename.as_ref().is_some_and(|r| r.path != pressed_path);
+                        if renaming_other {
+                            this.commit_rename_on_blur(cx);
+                        }
+                    });
+                })
+                .on_click(move |event, window, cx| {
+                    this_click.update(cx, |this, cx| this.on_row_click(index, event, window, cx));
+                })
+                .child(row_icon(
+                    &entries[index],
+                    icons.get(&IconKey::for_entry(&entries[index]), ROW_ICON),
+                    is_selected,
+                    &theme,
+                ))
+                .child(name_cell)
+                .into_any_element()
+            })
+            .flex_1()
+            .min_h_0()
+            .when(loading, |el| el.opacity(0.6))
+            .into_any_element()
+        };
+        columns.push(
+            attach_drop_only(
+                div(),
+                "column-active",
+                self.current_dir.clone(),
+                this.clone(),
+                t,
+            )
+            .flex_1()
+            .min_w(px(COLUMN_WIDTH))
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(active)
+            .into_any_element(),
+        );
+
+        div()
+            .id("columns")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .children(columns)
+            .into_any_element()
+    }
+
+    /// Clicking a row in an ancestor column: folders (and files alike)
+    /// navigate so that the clicked item ends up selected in the active
+    /// column, exactly like Finder.
+    fn column_navigate_to(
+        &mut self,
+        path: PathBuf,
+        _is_dir: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(parent) = path.parent().map(PathBuf::from) {
+            self.navigate(parent, cx);
+            self.pending_select = vec![path];
         }
     }
 
@@ -1378,9 +1793,18 @@ impl Explorer {
                 ("end", _) => return self.move_cursor_to(true, shift, cx),
                 // List: Right opens. Grid: arrows move by one cell, a row at a
                 // time vertically.
-                ("down", ViewMode::List) => return self.move_cursor(1, shift, cx),
-                ("up", ViewMode::List) => return self.move_cursor(-1, shift, cx),
-                ("right", ViewMode::List) if !shift => return self.open_selected(cx),
+                ("down", ViewMode::List | ViewMode::Column) => {
+                    return self.move_cursor(1, shift, cx)
+                }
+                ("up", ViewMode::List | ViewMode::Column) => {
+                    return self.move_cursor(-1, shift, cx)
+                }
+                ("right", ViewMode::List | ViewMode::Column) if !shift => {
+                    return self.open_selected(cx)
+                }
+                // Column view: ← focuses the parent column, keeping the
+                // folder we came from selected (Finder semantics).
+                ("left", ViewMode::Column) if !shift => return self.go_up_selecting_self(cx),
                 ("down", ViewMode::Grid) => {
                     let cols = self.grid_columns.max(1) as i32;
                     return self.move_cursor(cols, shift, cx);
@@ -1405,6 +1829,7 @@ impl Explorer {
                 ("f", _) => return self.focus_search(window, cx),
                 ("1", _) => return self.set_view_mode(ViewMode::List, cx),
                 ("2", _) => return self.set_view_mode(ViewMode::Grid, cx),
+                ("3", _) => return self.set_view_mode(ViewMode::Column, cx),
                 ("-", _) => return self.zoom_grid(-1.0, cx),
                 ("=" | "+", _) => return self.zoom_grid(1.0, cx),
                 ("a", false) => return self.select_all(cx),
@@ -1742,6 +2167,12 @@ impl Explorer {
                 ViewMode::Grid,
                 tr!("Icon view (⌘2)", "图标视图 (⌘2)"),
             ))
+            .child(button(
+                "view-column",
+                "ǁ",
+                ViewMode::Column,
+                tr!("Column view (⌘3)", "分栏视图 (⌘3)"),
+            ))
     }
 
     /// The ⚙ button that opens the settings menu (appearance, language).
@@ -1851,12 +2282,7 @@ impl Explorer {
             .child(sidebar_section(tr!("Locations", "位置"), t, locations))
     }
 
-    fn render_content(
-        &mut self,
-        t: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_content(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity();
         // Grid geometry depends on the available width and the zoom level.
         let grid_cell = self.grid_cell;
@@ -1913,6 +2339,10 @@ impl Explorer {
                 .unwrap_or_default(),
         );
 
+        if self.view_mode == ViewMode::Column {
+            let _ = is_grid;
+            return self.render_columns(t, window, cx);
+        }
         let body: AnyElement = match &self.load_state {
             LoadState::Failed(err) => div()
                 .id("content-error")
@@ -2218,6 +2648,7 @@ impl Explorer {
                     })
                     .child(body),
             )
+            .into_any_element()
     }
 
     fn render_table_header(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2602,6 +3033,10 @@ impl Explorer {
 
 // ---- row pieces ---------------------------------------------------------------
 
+fn entry_dir_is_dir(e: &FileEntry) -> bool {
+    e.kind == EntryKind::Directory
+}
+
 /// What a row/cell drags and whether it accepts drops: dragging a selected
 /// row drags the whole selection (Finder behaviour); only folders accept
 /// drops.
@@ -2907,8 +3342,8 @@ fn shortcut_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
                 ("⌘]  ·  ⏩", tr!("Forward", "前进")),
                 ("⌘↓  ·  ⌘O  ·  →", tr!("Open selection", "打开所选项目")),
                 (
-                    "⌘1  ·  ⌘2",
-                    tr!("List view · Icon view", "列表视图 · 图标视图"),
+                    "⌘1  ·  ⌘2  ·  ⌘3",
+                    tr!("List · Icon · Column view", "列表 · 图标 · 分栏视图"),
                 ),
                 (
                     "⌘+  ·  ⌘−",
