@@ -1345,8 +1345,9 @@ impl Explorer {
             TouchPhase::Ended => {
                 let swipe = self.swipe.take();
                 if let Some((total_dx, total_dy)) = swipe {
-                    let horizontal_enough =
-                        total_dx.abs() >= SWIPE_MIN_DX && total_dx.abs() > total_dy.abs() * 2.0;
+                    // Near-pure horizontal only, so scrolling a list
+                    // vertically never navigates.
+                    let horizontal_enough = total_dx.abs() >= SWIPE_MIN_DX && total_dy.abs() < 30.0;
                     // Verified on a trackpad: fingers moving left reports a
                     // negative delta.
                     if horizontal_enough
