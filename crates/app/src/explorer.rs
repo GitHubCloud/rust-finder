@@ -1826,6 +1826,8 @@ impl Explorer {
             .min_h_0()
             .flex()
             .flex_row()
+            // x-only: never convert vertical deltas into horizontal scrolling.
+            .restrict_scroll_to_axis()
             .overflow_x_scroll()
             .children(columns)
             .into_any_element()
