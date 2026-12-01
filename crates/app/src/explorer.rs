@@ -1286,8 +1286,8 @@ impl Explorer {
         }
     }
 
-    /// Two-finger horizontal swipe: right = back, left = forward, like
-    /// Safari. Deltas accumulate over the gesture; the decision is made on
+    /// Two-finger horizontal swipe: left = back, right = forward. Deltas
+    /// accumulate over the gesture; the decision is made on
     /// touch-phase Ended so a half-finished swipe never triggers.
     fn on_scroll_wheel(
         &mut self,
@@ -1313,13 +1313,13 @@ impl Explorer {
                 if let Some((total_dx, total_dy)) = swipe {
                     let horizontal_enough =
                         total_dx.abs() >= SWIPE_MIN_DX && total_dx.abs() > total_dy.abs() * 2.0;
-                    // Fingers moving right scrolls content rightwards, which
-                    // macOS reports as a negative delta under natural scrolling.
+                    // Verified on a trackpad: fingers moving left reports a
+                    // negative delta.
                     if horizontal_enough && self.rename.is_none() {
                         if total_dx < 0.0 {
-                            self.go_back(cx);
-                        } else {
                             self.go_forward(cx);
+                        } else {
+                            self.go_back(cx);
                         }
                     }
                 }
@@ -1376,11 +1376,10 @@ impl Explorer {
             match (ks.key.as_str(), self.view_mode) {
                 ("home", _) => return self.move_cursor_to(false, shift, cx),
                 ("end", _) => return self.move_cursor_to(true, shift, cx),
-                // List: Finder's Left = back, Right = open. Grid: arrows
-                // move by one cell, a row at a time vertically.
+                // List: Right opens. Grid: arrows move by one cell, a row at a
+                // time vertically.
                 ("down", ViewMode::List) => return self.move_cursor(1, shift, cx),
                 ("up", ViewMode::List) => return self.move_cursor(-1, shift, cx),
-                ("left", ViewMode::List) if !shift => return self.go_back(cx),
                 ("right", ViewMode::List) if !shift => return self.open_selected(cx),
                 ("down", ViewMode::Grid) => {
                     let cols = self.grid_columns.max(1) as i32;
@@ -2900,7 +2899,7 @@ fn shortcut_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             tr!("Navigate", "导航"),
             vec![
                 ("⌘↑", tr!("Go to parent folder", "回到上一级文件夹")),
-                ("⌘[  ·  ←  ·  ⏪", tr!("Back", "后退")),
+                ("⌘[  ·  ⏪", tr!("Back", "后退")),
                 ("⌘]  ·  ⏩", tr!("Forward", "前进")),
                 ("⌘↓  ·  ⌘O  ·  →", tr!("Open selection", "打开所选项目")),
                 (
