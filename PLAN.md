@@ -160,11 +160,11 @@
 - **验收**：与 Finder 互通拖拽，视觉上无生硬切换
 
 ### M6 — v0.1 发布（第 6 周）
-- [ ] 应用 bundle：图标、Info.plist、`codesign` + 本地 `cargo bundle` 产物
-- [ ] 性能回归：大目录、深递归搜索内存占用
-- [ ] 崩溃场景排查：无权限目录、网络卷断开、文件被并发删除
-- [ ] 写 README、截图、快捷键表
-- **验收**：可分发 DMG，日常可替代 Finder 做基础浏览
+- [x] 应用 bundle：图标、Info.plist、`codesign` + 本地 `cargo bundle` 产物
+- [x] 性能回归：大目录、深递归搜索内存占用
+- [x] 崩溃场景排查：无权限目录、网络卷断开、文件被并发删除
+- [x] 写 README、截图、快捷键表
+- **验收**：可分发 DMG，日常可替代 Finder 做基础浏览 ✅ `scripts/build-app.sh` 产出 `dist/Explorer.dmg`（ad-hoc 签名）
 
 ---
 

@@ -9,3 +9,6 @@ license.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["std", "NSWorkspace", "NSImage", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics", "NSImageRep", "NSColor", "NSColorSpace", "objc2-core-foundation"] }
 objc2-foundation = { workspace = true, features = ["std", "NSString", "NSGeometry"] }
+
+[dev-dependencies]
+image.workspace = true

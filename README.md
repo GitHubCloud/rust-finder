@@ -2,7 +2,7 @@
 
 一个用 **Rust + GPUI** 从零打造的 macOS 文件管理器，定位类似 Windows Explorer：界面干净清爽，操作便捷人性。
 
-> 状态：**M5 完成**（拖放、快捷键面板、动画、系统强调色）。项目处于早期开发阶段，详见 [工作计划](PLAN.md)。
+> 状态：**v0.1.0**（M1–M6 全部完成；可打包为 .app / DMG）。项目处于早期开发阶段，详见 [工作计划](PLAN.md)。
 
 ![Rust](https://img.shields.io/badge/rust-1.100-000000?logo=rust) ![Platform](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple) ![GPUI](https://img.shields.io/badge/GPUI-zed%40b47d928-blue)
 
@@ -145,14 +145,17 @@ cargo run -p explorer-app            # 编译并启动（debug）
 cargo build -p explorer-app          # 只编译 → target/debug/explorer
 ```
 
-### 发布构建
+### 打包成 .app / DMG
 
 ```bash
-cargo build --release -p explorer-app
-./target/release/explorer
+scripts/build-app.sh            # release 构建 → dist/Explorer.app + dist/Explorer.dmg
+scripts/build-app.sh --skip-build   # 已经构建过，只打包
+open dist/Explorer.app
 ```
 
-> 发布产物目前是一个独立的可执行文件（`target/release/explorer`），双击或从终端启动均可。`.app` bundle、图标、签名和 DMG 打包在 M6 完成。
+脚本做的事：拷贝 release 二进制 → 写入 [packaging/Info.plist](packaging/Info.plist) → 生成应用图标（`crates/platform/examples/make_icon.rs` 用 `image` crate 画出 iconset，`iconutil` 转成 icns）→ `codesign` ad-hoc 签名 → `hdiutil` 打出压缩 DMG（内含 `/Applications` 快捷方式）。
+
+> 签名是 **ad-hoc**（本机可运行，无公证人）。首次打开可能需要在"系统设置 › 隐私与安全性"里点"仍要打开"，或执行 `xattr -dr com.apple.quarantine /Applications/Explorer.app`。对外分发请用 Developer ID 签名并公证：`codesign --deep --sign "Developer ID Application: …"` + `notarytool`。
 
 ### 测试与检查
 
@@ -202,6 +205,8 @@ GPUI 仍在快速演进，API 变动频繁。本项目锁定 Zed 仓库的具体
 file-explorer/
 ├── Cargo.toml                 # workspace 根：成员、共享依赖、profile
 ├── PLAN.md                    # 工作计划与进度看板（唯一的进度来源）
+├── packaging/                 # Info.plist、应用图标（iconset → icns）
+├── scripts/build-app.sh       # 一键打包 .app + DMG
 ├── crates/
 │   ├── core/                  # explorer-core：纯逻辑，无 UI 依赖
 │   │   └── src/{lib,ops}.rs  #   FileEntry、read_dir、sort、format_size、format_modified；ops：重命名/复制/移动/副本/新建/废纸篓
@@ -259,7 +264,7 @@ file-explorer/
 | M3 | 文件操作 | ✅ 完成 |
 | M4 | 视图与搜索 | ✅ 完成 |
 | M5 | 拖拽与打磨 | ✅ 完成 |
-| M6 | v0.1 发布 | ⏳ 下一步 |
+| M6 | v0.1 发布 | ✅ 完成 |
 
 ---
 

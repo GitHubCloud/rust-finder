@@ -216,6 +216,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_root_yields_no_hits_and_no_panic() {
+        // e.g. an unmounted network volume.
+        let hits = search(
+            Path::new("/Volumes/definitely-not-mounted-xyz"),
+            "anything",
+            SearchOptions::default(),
+        );
+        assert!(hits.is_empty());
+    }
+
+    #[test]
     fn results_are_capped() {
         let root = tmp("cap");
         for i in 0..50 {

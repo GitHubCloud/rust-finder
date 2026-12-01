@@ -2,3 +2,5 @@
 *.swp
 .DS_Store
 /.cargo-home
+/dist
+/packaging/Explorer.iconset

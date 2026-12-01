@@ -390,6 +390,33 @@ mod tests {
     }
 
     #[test]
+    fn transfers_to_a_non_directory_fail_cleanly() {
+        // e.g. the destination vanished (unmounted volume, deleted folder).
+        let dir = tmp("non-dir");
+        let file = dir.join("file.txt");
+        fs::write(&file, b"").unwrap();
+        let src = dir.join("src.txt");
+        fs::write(&src, b"").unwrap();
+        assert!(copy_items(std::slice::from_ref(&src), &file).is_err());
+        assert!(move_items(std::slice::from_ref(&src), &file).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sources_vanishing_before_the_transfer_are_skipped_not_fatal() {
+        let dir = tmp("vanish");
+        let dest = dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let ghost = dir.join("ghost.txt");
+        let real = dir.join("real.txt");
+        fs::write(&real, b"r").unwrap();
+        let report = move_items(&[ghost, real], &dest).unwrap();
+        assert_eq!(report.created, [dest.join("real.txt")]);
+        assert_eq!(report.skipped.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn default_new_folder_path_is_untitled_folder() {
         let dir = tmp("default-folder");
         assert_eq!(default_new_folder_path(&dir), dir.join("untitled folder"));
