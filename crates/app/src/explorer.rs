@@ -14,7 +14,8 @@ use gpui::{
     div, ease_in_out, list, prelude::*, px, uniform_list, Animation, AnimationExt, AnyElement,
     ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
     FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, SharedString, Stateful, StyleRefinement, Subscription, Task, Window,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Stateful, StyleRefinement, Subscription,
+    Task, TouchPhase, Window,
 };
 
 use crate::tr;
@@ -234,7 +235,13 @@ pub struct Explorer {
     config: Config,
     /// Where the settings menu was opened, so it can be reopened in place.
     settings_anchor: Option<Point<Pixels>>,
+    /// Two-finger swipe in progress: accumulated (dx, dy) in pixels.
+    swipe: Option<(f32, f32)>,
 }
+
+/// A horizontal two-finger swipe navigates history once it exceeds this
+/// many pixels (and is clearly horizontal).
+const SWIPE_MIN_DX: f32 = 60.0;
 
 impl Explorer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -312,6 +319,7 @@ impl Explorer {
             show_shortcuts: false,
             config,
             settings_anchor: None,
+            swipe: None,
         };
         this.load_dir(start, cx);
         this
@@ -1279,6 +1287,48 @@ impl Explorer {
         }
     }
 
+    /// Two-finger horizontal swipe: right = back, left = forward, like
+    /// Safari. Deltas accumulate over the gesture; the decision is made on
+    /// touch-phase Ended so a half-finished swipe never triggers.
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
+            // Lines are ~40px each; only used by mouse wheels, never swipes.
+            ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
+        };
+        match event.touch_phase {
+            TouchPhase::Started => self.swipe = Some((0.0, 0.0)),
+            TouchPhase::Moved => {
+                if let Some(acc) = self.swipe.as_mut() {
+                    acc.0 += dx;
+                    acc.1 += dy;
+                }
+            }
+            TouchPhase::Ended => {
+                let swipe = self.swipe.take();
+                if let Some((total_dx, total_dy)) = swipe {
+                    let horizontal_enough =
+                        total_dx.abs() >= SWIPE_MIN_DX && total_dx.abs() > total_dy.abs() * 2.0;
+                    // Fingers moving right scrolls content rightwards, which
+                    // macOS reports as a negative delta under natural scrolling.
+                    if horizontal_enough && self.rename.is_none() {
+                        if total_dx < 0.0 {
+                            self.go_back(cx);
+                        } else {
+                            self.go_forward(cx);
+                        }
+                    }
+                }
+            }
+            TouchPhase::Cancelled => self.swipe = None,
+        }
+    }
+
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
             self.view_mode = mode;
@@ -1479,6 +1529,7 @@ impl Render for Explorer {
             .track_focus(&focus_handle)
             .key_context("Explorer")
             .on_key_down(cx.listener(Self::handle_key))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, move |_e, window, cx| {
                 let focus_handle = focus_handle_for_click.clone();
                 // Clicking anywhere in the window brings keyboard focus back.
@@ -2850,8 +2901,8 @@ fn shortcut_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             tr!("Navigate", "导航"),
             vec![
                 ("⌘↑", tr!("Go to parent folder", "回到上一级文件夹")),
-                ("⌘[  ·  ←", tr!("Back", "后退")),
-                ("⌘]  ·  →", tr!("Open selection", "打开所选项目")),
+                ("⌘[  ·  ←  ·  ⏩", tr!("Back", "后退")),
+                ("⏪  ·  →  ·  ⌘]", tr!("Forward", "前进")),
                 ("⌘↓  ·  ⌘O", tr!("Open selection", "打开所选项目")),
                 (
                     "⌘1  ·  ⌘2",
