@@ -431,12 +431,11 @@ impl Explorer {
     /// Open the selection. Single folder/file only: batch-opening is too easy
     /// to trigger by accident with ⌘O on a wide selection.
     fn open_selected(&mut self, cx: &mut Context<Self>) {
+        // Only a single item opens: batch-opening is too easy to trigger by
+        // accident on a wide selection. With nothing selected, do nothing.
         let indices: Vec<usize> = self.selection.selected().collect();
         if indices.len() == 1 {
             self.open_entry(indices[0], cx);
-        } else if indices.is_empty() {
-            // No selection: treat the directory itself as the thing to show.
-            self.go_up(cx);
         }
     }
 
@@ -2901,9 +2900,9 @@ fn shortcut_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             tr!("Navigate", "导航"),
             vec![
                 ("⌘↑", tr!("Go to parent folder", "回到上一级文件夹")),
-                ("⌘[  ·  ←  ·  ⏩", tr!("Back", "后退")),
-                ("⏪  ·  →  ·  ⌘]", tr!("Forward", "前进")),
-                ("⌘↓  ·  ⌘O", tr!("Open selection", "打开所选项目")),
+                ("⌘[  ·  ←  ·  ⏪", tr!("Back", "后退")),
+                ("⌘]  ·  ⏩", tr!("Forward", "前进")),
+                ("⌘↓  ·  ⌘O  ·  →", tr!("Open selection", "打开所选项目")),
                 (
                     "⌘1  ·  ⌘2",
                     tr!("List view · Icon view", "列表视图 · 图标视图"),
