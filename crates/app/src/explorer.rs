@@ -11,11 +11,11 @@ use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
 };
 use gpui::{
-    div, ease_in_out, list, prelude::*, px, uniform_list, Animation, AnimationExt, AnyElement,
-    ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
-    FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, SharedString, Stateful, StyleRefinement, Subscription,
-    Task, TouchPhase, Window,
+    div, ease_in_out, list, point, prelude::*, px, uniform_list, Animation, AnimationExt,
+    AnyElement, ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload, ExternalPaths,
+    FileDragPaths, FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    Stateful, StyleRefinement, Subscription, Task, TouchPhase, Window,
 };
 
 use crate::tr;
@@ -249,6 +249,10 @@ pub struct Explorer {
     column_cache: HashMap<PathBuf, Rc<Vec<FileEntry>>>,
     /// Scroll state per ancestor column.
     column_scroll: HashMap<PathBuf, ListState>,
+    /// Scroll handle of the horizontally scrolling column strip.
+    column_strip_scroll: ScrollHandle,
+    /// Number of columns rendered last frame; a growth scrolls the strip.
+    column_count_seen: usize,
 }
 
 /// A horizontal two-finger swipe navigates history once it exceeds this
@@ -335,6 +339,8 @@ impl Explorer {
             column_root: start.clone(),
             column_cache: HashMap::new(),
             column_scroll: HashMap::new(),
+            column_strip_scroll: ScrollHandle::new(),
+            column_count_seen: 0,
         };
         this.load_dir(start, cx);
         this
@@ -1270,6 +1276,19 @@ impl Explorer {
             extend: mouse.up.modifiers.shift,
         };
         self.selection.click(index, mods, self.entries.len());
+        // Column view: a plain single click on a folder opens it as the next
+        // column (Finder behaviour); files still need a double click.
+        let plain_click = !mods.toggle && !mods.extend && mouse.up.click_count == 1;
+        let folder = self
+            .entries
+            .get(index)
+            .is_some_and(|e| e.kind == EntryKind::Directory);
+        if self.view_mode == ViewMode::Column && plain_click && folder {
+            if let Some(path) = self.entries.get(index).map(|e| e.path.clone()) {
+                self.navigate(path, cx);
+                return;
+            }
+        }
         if mouse.up.click_count == 2 {
             self.open_entry(index, cx);
         }
@@ -1330,7 +1349,10 @@ impl Explorer {
                         total_dx.abs() >= SWIPE_MIN_DX && total_dx.abs() > total_dy.abs() * 2.0;
                     // Verified on a trackpad: fingers moving left reports a
                     // negative delta.
-                    if horizontal_enough && self.rename.is_none() {
+                    if horizontal_enough
+                        && self.rename.is_none()
+                        && self.view_mode != ViewMode::Column
+                    {
                         if total_dx < 0.0 {
                             self.go_forward(cx);
                         } else {
@@ -1716,13 +1738,25 @@ impl Explorer {
             .into_any_element(),
         );
 
+        // Keep the newest (rightmost) column in view when the strip grows.
+        let scroll_right = columns.len() > self.column_count_seen;
+        self.column_count_seen = columns.len();
+        let strip = self.column_strip_scroll.clone();
+        let strip_for_cb = strip.clone();
         div()
+            .on_children_prepainted(move |_bounds, _window, _cx| {
+                if scroll_right {
+                    let max = strip_for_cb.max_offset();
+                    strip_for_cb.set_offset(point(max.x, px(0.)));
+                }
+            })
             .id("columns")
+            .track_scroll(&strip)
             .flex_1()
             .min_h_0()
             .flex()
             .flex_row()
-            .overflow_hidden()
+            .overflow_x_scroll()
             .children(columns)
             .into_any_element()
     }
