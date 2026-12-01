@@ -1524,125 +1524,129 @@ impl Explorer {
                 icons.ensure_loaded(key, ROW_ICON, entry.path.clone(), cx);
             }
             let dir_clone = dir.clone();
+            let this_col = this.clone();
             columns.push(
-                div()
-                    .id(ElementId::NamedInteger("column".into(), path_hash(dir)))
-                    .w(px(COLUMN_WIDTH))
-                    .flex_shrink_0()
-                    .h_full()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .border_r_1()
-                    .border_color(t.border)
-                    .child(
-                        uniform_list(
-                            ElementId::NamedInteger("column-list".into(), path_hash(dir)),
-                            len,
-                            move |range, _window, _cx| {
-                                range
-                                    .map(|index| {
-                                        let entry = &entries[index];
-                                        let on_path = entry.path == next;
-                                        let is_dir = entry.kind == EntryKind::Directory;
-                                        let icon = icons.get(&IconKey::for_entry(entry), ROW_ICON);
-                                        let this_click = this_click.clone();
-                                        let this_menu = this_menu.clone();
-                                        let this_drag = this_drag.clone();
-                                        let (payload, drop_target) =
-                                            drag_for(index, &entries, &Selection::default());
-                                        let entry_path = entry.path.clone();
-                                        let entry_path_rc = entry_path.clone();
-                                        let entry_dir = entry_dir_is_dir(entry);
-                                        attach_drag(
-                                            div(),
-                                            ElementId::NamedInteger(
-                                                "column-row".into(),
-                                                path_hash(&entry.path),
-                                            ),
-                                            payload,
-                                            drop_target,
-                                            this_drag,
-                                            &theme,
-                                        )
-                                        .h(px(ROW_HEIGHT))
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .px_3()
-                                        .gap_2()
-                                        .rounded_sm()
-                                        .bg(if on_path {
-                                            theme.selection
-                                        } else {
-                                            theme.background
-                                        })
-                                        .when(!on_path, |el| {
-                                            el.hover(move |s: StyleRefinement| s.bg(theme.hover))
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            move |event, window, cx| {
-                                                this_menu.update(cx, |this, cx| {
-                                                    this.column_navigate_to(
-                                                        entry_path_rc.clone(),
-                                                        entry_dir,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    let _ = event;
-                                                });
-                                            },
-                                        )
-                                        .on_click(move |_e, window, cx| {
-                                            this_click.update(cx, |this, cx| {
-                                                this.column_navigate_to(
-                                                    entry_path.clone(),
-                                                    entry_dir,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                        })
-                                        .child(row_icon(entry, icon, on_path, &theme))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_color(if on_path {
-                                                    theme.on_selection
-                                                } else {
-                                                    theme.text
-                                                })
-                                                .child(SharedString::from(entry.name.clone())),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if on_path {
-                                                    theme.on_selection
-                                                } else {
-                                                    theme.secondary_text
-                                                })
-                                                .child(if is_dir { "›" } else { "" }),
-                                        )
-                                        .into_any_element()
+                // Dropping on a column's blank space moves into that
+                // column's folder, like Finder.
+                attach_drop_only(
+                    div(),
+                    ElementId::NamedInteger("column".into(), path_hash(&dir_clone)),
+                    dir_clone.clone(),
+                    this_col,
+                    t,
+                )
+                .w(px(COLUMN_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .border_r_1()
+                .border_color(t.border)
+                .child(
+                    uniform_list(
+                        ElementId::NamedInteger("column-list".into(), path_hash(dir)),
+                        len,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|index| {
+                                    let entry = &entries[index];
+                                    let on_path = entry.path == next;
+                                    let is_dir = entry.kind == EntryKind::Directory;
+                                    let icon = icons.get(&IconKey::for_entry(entry), ROW_ICON);
+                                    let this_click = this_click.clone();
+                                    let this_menu = this_menu.clone();
+                                    let this_drag = this_drag.clone();
+                                    let (payload, drop_target) =
+                                        drag_for(index, &entries, &Selection::default());
+                                    let entry_path = entry.path.clone();
+                                    let entry_path_rc = entry_path.clone();
+                                    let entry_dir = entry_dir_is_dir(entry);
+                                    attach_drag(
+                                        div(),
+                                        ElementId::NamedInteger(
+                                            "column-row".into(),
+                                            path_hash(&entry.path),
+                                        ),
+                                        payload,
+                                        drop_target,
+                                        this_drag,
+                                        &theme,
+                                    )
+                                    .h(px(ROW_HEIGHT))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .px_3()
+                                    .gap_2()
+                                    .rounded_sm()
+                                    .bg(if on_path {
+                                        theme.selection
+                                    } else {
+                                        theme.background
                                     })
-                                    .collect()
-                            },
-                        )
-                        .flex_1()
-                        .min_h_0(),
+                                    .when(!on_path, |el| {
+                                        el.hover(move |s: StyleRefinement| s.bg(theme.hover))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                                        this_menu.update(cx, |this, cx| {
+                                            this.column_navigate_to(
+                                                entry_path_rc.clone(),
+                                                entry_dir,
+                                                window,
+                                                cx,
+                                            );
+                                            let _ = event;
+                                        });
+                                    })
+                                    .on_click(move |_e, window, cx| {
+                                        this_click.update(cx, |this, cx| {
+                                            this.column_navigate_to(
+                                                entry_path.clone(),
+                                                entry_dir,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    })
+                                    .child(row_icon(entry, icon, on_path, &theme))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_color(if on_path {
+                                                theme.on_selection
+                                            } else {
+                                                theme.text
+                                            })
+                                            .child(SharedString::from(entry.name.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if on_path {
+                                                theme.on_selection
+                                            } else {
+                                                theme.secondary_text
+                                            })
+                                            .child(if is_dir { "›" } else { "" }),
+                                    )
+                                    .into_any_element()
+                                })
+                                .collect()
+                        },
                     )
-                    .into_any_element(),
+                    .flex_1()
+                    .min_h_0(),
+                )
+                .into_any_element(),
             );
-            let _ = dir_clone;
         }
 
         // Active column: the regular list rows, reusing `entries`/`selection`.
