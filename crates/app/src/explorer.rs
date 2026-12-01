@@ -1735,19 +1735,33 @@ impl Explorer {
         );
 
         // Keep the newest (rightmost) column in view when the strip grows.
-        // The new column's layout is not known yet this frame, so scroll on
-        // the next frame, when max_offset() accounts for it.
-        if columns.len() > self.column_count_seen {
-            let strip = self.column_strip_scroll.clone();
-            window.on_next_frame(move |window, _cx| {
-                let max = strip.max_offset();
-                strip.set_offset(point(max.x, px(0.)));
-                window.refresh();
-            });
-        }
+        // Children bounds are known inside on_children_prepainted, so the
+        // target offset comes from the last column's right edge rather than
+        // max_offset(), which lags one frame behind the layout.
+        let scroll_right = columns.len() > self.column_count_seen;
         self.column_count_seen = columns.len();
         let strip = self.column_strip_scroll.clone();
+        let strip_cb = strip.clone();
+        let fallback_width = window.viewport_size().width.as_f32() - SIDE_PANELS - 2.0;
         div()
+            .on_children_prepainted(move |child_bounds, window, _cx| {
+                if !scroll_right {
+                    return;
+                }
+                let Some(last) = child_bounds.last().copied() else {
+                    return;
+                };
+                let strip_bounds = strip_cb.bounds();
+                let visible_right = if strip_bounds.size.width > px(0.) {
+                    strip_bounds.right()
+                } else {
+                    // Container not measured yet: assume it spans the content area.
+                    px(fallback_width)
+                };
+                let target = (last.right() - visible_right + px(12.0)).max(px(0.));
+                strip_cb.set_offset(point(target, px(0.)));
+                window.refresh();
+            })
             .id("columns")
             .track_scroll(&strip)
             .flex_1()
