@@ -1422,12 +1422,7 @@ impl Explorer {
     }
 
     /// Render the Miller columns: ancestors, then the active column.
-    fn render_columns(
-        &mut self,
-        t: &Theme,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_columns(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // Keep the root sensible when we navigated outside it.
         if !self.current_dir.starts_with(&self.column_root) {
             self.column_root = self.current_dir.clone();
@@ -1739,17 +1734,19 @@ impl Explorer {
         );
 
         // Keep the newest (rightmost) column in view when the strip grows.
-        let scroll_right = columns.len() > self.column_count_seen;
+        // The new column's layout is not known yet this frame, so scroll on
+        // the next frame, when max_offset() accounts for it.
+        if columns.len() > self.column_count_seen {
+            let strip = self.column_strip_scroll.clone();
+            window.on_next_frame(move |window, _cx| {
+                let max = strip.max_offset();
+                strip.set_offset(point(max.x, px(0.)));
+                window.refresh();
+            });
+        }
         self.column_count_seen = columns.len();
         let strip = self.column_strip_scroll.clone();
-        let strip_for_cb = strip.clone();
         div()
-            .on_children_prepainted(move |_bounds, _window, _cx| {
-                if scroll_right {
-                    let max = strip_for_cb.max_offset();
-                    strip_for_cb.set_offset(point(max.x, px(0.)));
-                }
-            })
             .id("columns")
             .track_scroll(&strip)
             .flex_1()
@@ -1767,11 +1764,16 @@ impl Explorer {
     fn column_navigate_to(
         &mut self,
         path: PathBuf,
-        _is_dir: bool,
+        is_dir: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(parent) = path.parent().map(PathBuf::from) {
+        if is_dir {
+            // A folder in an ancestor column becomes the active column: its
+            // children appear as the next column, siblings close implicitly.
+            self.navigate(path, cx);
+        } else if let Some(parent) = path.parent().map(PathBuf::from) {
+            // A file: go to its column and select it.
             self.navigate(parent, cx);
             self.pending_select = vec![path];
         }
