@@ -443,6 +443,7 @@ impl Explorer {
         self.selection.clear();
         self.rename = None;
         self.menu = None;
+        self.settings_anchor = None;
         self.pending_select.clear();
         if self.is_searching() || self.search_hits.is_some() {
             self.search_hits = None;
@@ -1060,12 +1061,12 @@ impl Explorer {
             MenuAction::Trash => self.trash_selected(cx),
             MenuAction::NewFolder => self.new_folder(cx),
             MenuAction::SelectAll => self.select_all(cx),
-            MenuAction::Appearance(setting) => self.set_appearance(setting),
-            MenuAction::Language(setting) => self.set_language(setting),
+            MenuAction::Appearance(setting) => self.set_appearance(setting, cx),
+            MenuAction::Language(setting) => self.set_language(setting, cx),
         }
     }
 
-    fn set_appearance(&mut self, setting: AppearanceSetting) {
+    fn set_appearance(&mut self, setting: AppearanceSetting, cx: &mut Context<Self>) {
         self.config.appearance = setting;
         crate::theme::set_appearance_override(match setting {
             AppearanceSetting::System => None,
@@ -1073,24 +1074,26 @@ impl Explorer {
             AppearanceSetting::Dark => Some(gpui::WindowAppearance::Dark),
         });
         let _ = self.config.save();
-        self.open_settings_menu_again();
+        self.open_settings_menu_again(cx);
     }
 
-    fn set_language(&mut self, setting: LangSetting) {
+    fn set_language(&mut self, setting: LangSetting, cx: &mut Context<Self>) {
         self.config.language = setting;
         i18n::set_lang(self.config.effective_lang());
         let _ = self.config.save();
-        self.open_settings_menu_again();
+        self.open_settings_menu_again(cx);
     }
 
     /// After toggling a setting, reopen the menu at the same place so the
     /// check marks update and the user can pick again.
-    fn open_settings_menu_again(&mut self) {
-        if let Some(anchor) = self.settings_anchor.take() {
+    fn open_settings_menu_again(&mut self, cx: &mut Context<Self>) {
+        // Keep the anchor: the user may toggle several settings in a row.
+        if let Some(anchor) = self.settings_anchor {
             self.menu = Some(ContextMenu {
                 anchor,
                 items: settings_menu_items(&self.config),
             });
+            cx.notify();
         }
     }
 
@@ -1381,6 +1384,7 @@ impl Explorer {
                     if self.menu.take().is_none() {
                         self.selection.clear();
                     }
+                    self.settings_anchor = None;
                     cx.notify();
                 }
                 _ => {}
@@ -2507,6 +2511,7 @@ impl Explorer {
                 cx.stop_propagation();
                 this_close.update(cx, |this, cx| {
                     this.menu = None;
+                    this.settings_anchor = None;
                     cx.notify();
                 });
             })
@@ -2514,6 +2519,7 @@ impl Explorer {
                 cx.stop_propagation();
                 this_close_r.update(cx, |this, cx| {
                     this.menu = None;
+                    this.settings_anchor = None;
                     cx.notify();
                 });
             })
