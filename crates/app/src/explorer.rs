@@ -13,7 +13,7 @@ use explorer_core::{
 use gpui::{
     div, ease_in_out, list, point, prelude::*, px, uniform_list, Animation, AnimationExt,
     AnyElement, ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FocusHandle, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    FileDragPaths, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
     Stateful, StyleRefinement, Subscription, Task, TouchPhase, Window,
 };
@@ -240,8 +240,8 @@ pub struct Explorer {
     config: Config,
     /// Where the settings menu was opened, so it can be reopened in place.
     settings_anchor: Option<Point<Pixels>>,
-    /// Two-finger swipe in progress: accumulated (dx, dy) in pixels.
-    swipe: Option<(f32, f32)>,
+    /// Two-finger swipe in progress.
+    swipe: Option<Swipe>,
     /// Column view: the folder the columns start from. Navigating to a
     /// folder outside it moves the root.
     column_root: PathBuf,
@@ -258,6 +258,20 @@ pub struct Explorer {
 /// A horizontal two-finger swipe navigates history once it exceeds this
 /// many pixels (and is clearly horizontal).
 const SWIPE_MIN_DX: f32 = 60.0;
+
+/// A two-finger gesture being tracked. Once the dominant axis is known the
+/// other axis is pinned to its starting offset, so a vertical scroll never
+/// wiggles the column strip sideways (and vice versa).
+struct Swipe {
+    dx: f32,
+    dy: f32,
+    /// `Some(true)` once the gesture is locked to the vertical axis,
+    /// `Some(false)` for horizontal, `None` until it is decided.
+    vertical: Option<bool>,
+    /// Scroll state at gesture start, restored on the locked-out axis.
+    strip_x: Pixels,
+    lists: Vec<(ListState, ListOffset)>,
+}
 
 impl Explorer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1323,6 +1337,9 @@ impl Explorer {
     /// Two-finger horizontal swipe: left = back, right = forward. Deltas
     /// accumulate over the gesture; the decision is made on
     /// touch-phase Ended so a half-finished swipe never triggers.
+    /// Two-finger gesture tracking: horizontal swipes navigate history
+    /// (left = back, right = forward); once an axis is dominant, the other
+    /// axis is pinned so nested scrollers never move diagonally.
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
@@ -1335,16 +1352,57 @@ impl Explorer {
             ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
         };
         match event.touch_phase {
-            TouchPhase::Started => self.swipe = Some((0.0, 0.0)),
+            TouchPhase::Started => {
+                // Remember every scroll offset so the locked-out axis can be
+                // restored after the containers have already consumed the event.
+                let mut lists = vec![(
+                    self.list_state.clone(),
+                    self.list_state.logical_scroll_top(),
+                )];
+                if self.view_mode == ViewMode::Column {
+                    for dir in self.column_ancestors() {
+                        if let Some(state) = self.column_scroll.get(&dir) {
+                            lists.push((state.clone(), state.logical_scroll_top()));
+                        }
+                    }
+                }
+                self.swipe = Some(Swipe {
+                    dx: 0.0,
+                    dy: 0.0,
+                    vertical: None,
+                    strip_x: self.column_strip_scroll.offset().x,
+                    lists,
+                });
+            }
             TouchPhase::Moved => {
-                if let Some(acc) = self.swipe.as_mut() {
-                    acc.0 += dx;
-                    acc.1 += dy;
+                if let Some(swipe) = self.swipe.as_mut() {
+                    swipe.dx += dx;
+                    swipe.dy += dy;
+                    // Decide the axis from the first few pixels of movement.
+                    if swipe.vertical.is_none() && (swipe.dx.abs() > 6.0 || swipe.dy.abs() > 6.0) {
+                        swipe.vertical = Some(swipe.dy.abs() > swipe.dx.abs());
+                    }
+                    match swipe.vertical {
+                        // Vertical gesture: keep the column strip where it was.
+                        Some(true) => {
+                            let x = swipe.strip_x;
+                            self.column_strip_scroll.set_offset(point(x, px(0.)));
+                        }
+                        // Horizontal gesture: keep every list where it was.
+                        Some(false) => {
+                            for (state, top) in &swipe.lists {
+                                state.scroll_to(*top);
+                            }
+                        }
+                        None => {}
+                    }
                 }
             }
             TouchPhase::Ended => {
                 let swipe = self.swipe.take();
-                if let Some((total_dx, total_dy)) = swipe {
+                if let Some(swipe) = swipe {
+                    let total_dx = swipe.dx;
+                    let total_dy = swipe.dy;
                     // Near-pure horizontal only, so scrolling a list
                     // vertically never navigates.
                     let horizontal_enough = total_dx.abs() >= SWIPE_MIN_DX && total_dy.abs() < 30.0;
