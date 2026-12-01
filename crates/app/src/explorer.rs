@@ -2026,22 +2026,26 @@ impl Explorer {
                                                 .min_h(px(20.0))
                                                 .child(input)
                                                 .into_any_element(),
-                                            None => div()
-                                                .flex()
-                                                .justify_center()
-                                                .items_center()
-                                                .h(px(52.0))
-                                                .child(match icon {
-                                                    Some(image) => gpui::img(image)
-                                                        .size(px(48.0))
-                                                        .into_any_element(),
-                                                    None => div()
-                                                        .text_xs()
-                                                        .text_color(theme.secondary_text)
-                                                        .child("·")
-                                                        .into_any_element(),
-                                                })
-                                                .into_any_element(),
+                                            None => {
+                                                // The icon scales with the cell (⌘+ / ⌘−).
+                                                let icon_px = (cell_px * 0.5).clamp(24.0, 96.0);
+                                                div()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .items_center()
+                                                    .h(px(icon_px + 4.0))
+                                                    .child(match icon {
+                                                        Some(image) => gpui::img(image)
+                                                            .size(px(icon_px))
+                                                            .into_any_element(),
+                                                        None => div()
+                                                            .text_xs()
+                                                            .text_color(theme.secondary_text)
+                                                            .child("·")
+                                                            .into_any_element(),
+                                                    })
+                                                    .into_any_element()
+                                            }
                                         })
                                         .child(
                                             div()
