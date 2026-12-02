@@ -2699,6 +2699,7 @@ impl Explorer {
     ) -> impl IntoElement {
         let hover_ok = !self.overlay_open();
         let search_focused = self.search_input.read(cx).focus_handle.is_focused(window);
+        let search_expanded = search_focused || self.is_searching();
         let this = cx.entity();
 
         let nav_button = |id: &'static str,
@@ -2801,11 +2802,7 @@ impl Explorer {
                     .gap_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(if search_focused || self.is_searching() {
-                        t.accent
-                    } else {
-                        t.border
-                    })
+                    .border_color(if search_expanded { t.accent } else { t.border })
                     .when(search_focused, |el| el.shadow_sm())
                     .when(hover_ok, |el| {
                         el.hover(move |s: StyleRefinement| s.border_color(t.accent))
@@ -2837,12 +2834,18 @@ impl Explorer {
                         )
                     })
                     .with_animation(
-                        ElementId::NamedInteger(
-                            "search-box-width".into(),
-                            (search_focused || self.is_searching()) as u64,
-                        ),
+                        ElementId::NamedInteger("search-box-width".into(), search_expanded as u64),
                         Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
-                        |el, delta| el.w(px(240.0 + 80.0 * delta)),
+                        // Only the expanding direction animates: when not
+                        // focused the box stays at its resting width instead
+                        // of playing the first-mount animation up to 320.
+                        move |el, delta| {
+                            el.w(px(if search_expanded {
+                                240.0 + 80.0 * delta
+                            } else {
+                                240.0
+                            }))
+                        },
                     ),
             )
     }
