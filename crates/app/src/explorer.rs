@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf, process::Command, rc::Rc, time::D
 use futures::channel::mpsc;
 use notify::Watcher as _;
 
-use explorer_core::ai::{self, AiFilter, LlmConfig};
+use explorer_core::ai::{self, AiFilter, LlmConfig, SearchContext};
 use explorer_core::search::{self, SearchHit};
 use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
@@ -605,6 +605,7 @@ impl Explorer {
         let root = self.current_dir.clone();
         let cfg = self.config.llm.clone();
         let show_hidden = self.show_hidden;
+        let context = SearchContext::new(root.clone());
         self.load_generation += 1;
         self.selection.clear();
         self.rename = None;
@@ -615,16 +616,34 @@ impl Explorer {
             cx,
         );
         cx.spawn(async move |this, cx| {
-            let started = std::time::Instant::now();
-            let index = cx
-                .background_spawn(async move { ai::build_index(&root, show_hidden) })
-                .await;
-            let index_ms = started.elapsed().as_millis();
             let llm_started = std::time::Instant::now();
             let filter = cx
-                .background_spawn(async move { ai::interpret(&query, &cfg) })
+                .background_spawn(async move { ai::interpret(&query, &cfg, &context) })
                 .await;
             let llm_ms = llm_started.elapsed().as_millis();
+            // A named folder ("chatbot-service 中的 …") moves the index root
+            // to that folder's parent so it can actually be searched.
+            let requested_folders = filter
+                .as_ref()
+                .map(|f| f.folders.clone())
+                .unwrap_or_default();
+            let (index_root, scope) = {
+                let base = root.clone();
+                let folders = requested_folders.clone();
+                cx.background_spawn(async move {
+                    match ai::resolve_scope(&base, &folders) {
+                        Some((index_root, matched)) => (index_root, matched),
+                        None => (base, Vec::new()),
+                    }
+                })
+                .await
+            };
+            let started = std::time::Instant::now();
+            let index_root_bg = index_root.clone();
+            let index = cx
+                .background_spawn(async move { ai::build_index(&index_root_bg, show_hidden) })
+                .await;
+            let index_ms = started.elapsed().as_millis();
             this.update(cx, |this, cx| {
                 match &filter {
                     Ok(f) => this.log(
@@ -657,7 +676,7 @@ impl Explorer {
                     }
                 };
                 let today = chrono::Local::now().date_naive();
-                let matched = ai::apply_filter(&index, &filter, today);
+                let matched = ai::apply_filter_in(&index, &filter, today, &scope);
                 this.log(
                     format!(
                         "AI result: {} matches in {} ms",
@@ -666,7 +685,7 @@ impl Explorer {
                     ),
                     cx,
                 );
-                let root = this.current_dir.clone();
+                let root = index_root.clone();
                 let hits: Vec<SearchHit> = matched
                     .into_iter()
                     .map(|entry| {

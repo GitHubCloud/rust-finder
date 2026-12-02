@@ -5,9 +5,9 @@
 //! is never sent. Any OpenAI-compatible chat endpoint works (OpenAI, DeepSeek,
 //! Moonshot, a local Ollama, …) by setting [`LlmConfig::base_url`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use chrono::{Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::{search::collect_entries, FileEntry};
@@ -60,6 +60,26 @@ pub struct AiFilter {
     pub before: Option<NaiveDate>,
     /// `small` (< 1 MB), `medium` (1–100 MB), `large` (> 100 MB).
     pub size_hint: Option<String>,
+    /// Folder or project names the request scoped itself to (e.g. a project
+    /// directory the user mentioned). Empty = the current folder.
+    pub folders: Vec<String>,
+}
+
+/// What the model may use to interpret a query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchContext {
+    /// The folder the user is looking at.
+    pub cwd: PathBuf,
+    pub today: NaiveDate,
+}
+
+impl SearchContext {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            today: Local::now().date_naive(),
+        }
+    }
 }
 
 /// Upper bound on how many entries of a folder are considered.
@@ -67,17 +87,12 @@ pub const MAX_INDEX_ENTRIES: usize = 20_000;
 pub const MAX_AI_RESULTS: usize = 500;
 
 /// The system prompt sent with every request.
-pub fn system_prompt(today: NaiveDate) -> String {
+pub fn system_prompt(today: NaiveDate, cwd: &Path) -> String {
     format!(
-        "You convert a user's file-search request into a JSON filter for searching files on their Mac by name, type, size and modification date. \
-Today is {today}. \
-Reply with ONLY a JSON object, no markdown, matching exactly this shape: \
-{{\"kinds\":[...],\"keywords\":[...],\"after\":\"YYYY-MM-DD\"|null,\"before\":\"YYYY-MM-DD\"|null,\"size_hint\":\"small\"|\"medium\"|\"large\"|null}}. \
-Rules: kinds are lower-case extensions without a dot (e.g. [\"ppt\",\"pptx\",\"key\"]) and empty means any type; \
-keywords are short substrings (1–3 words each) likely to appear in file names, give several alternatives including both languages when the request is ambiguous; \
-resolve relative dates like \"yesterday\" or \"last week\" into the after/before range in local dates (before is inclusive); \
-if the request mentions size (\"那个很大的视频\") set size_hint. \
-Keep the filter broad rather than empty: when unsure, leave a field empty/null instead of guessing."
+        "You translate a user's file-search request into a JSON filter that is applied locally to a folder index. Reply with ONLY one JSON object, no prose, no markdown fences, matching exactly: {{\"kinds\":[...],\"keywords\":[...],\"after\":\"YYYY-MM-DD\"|null,\"before\":\"YYYY-MM-DD\"|null,\"size_hint\":\"small\"|\"medium\"|\"large\"|null,\"folders\":[...]}} Today is {today}. The user is currently in: {cwd_display}. Rules: (1) kinds: lower-case file extensions without the dot, e.g. [\"md\",\"txt\"] for markdown, [\"ppt\",\"pptx\",\"key\"] for presentations; empty array means any type. (2) keywords: 1-3 short lowercase substrings that would appear in a file NAME; give several alternatives, including both English and Chinese when the request could match either; do not include file extensions here. (3) after/before: resolve relative dates (\"yesterday\", \"last week\", \"this month\", \"昨天\", \"上周\") into inclusive local dates; leave both null unless the request has a time reference. (4) size_hint: set only when the request mentions size (\"那个很大的视频\"). (5) folders: when the user names a project, folder or directory (\"chatbot-service 里的\", \"APC Docs 目录中\", \"在 project x 里\"), put those folder names here, case-insensitive, without slashes. The app then searches inside the nearest matching folder instead of the current one. Empty array means search the current folder only. Do not be over-specific: prefer leaving a field empty over inventing constraints that could exclude the file. Examples: \"我昨天做的那个PPT\" -> {{\"kinds\":[\"ppt\",\"pptx\",\"key\"],\"keywords\":[],\"after\":\"{yesterday}\",\"before\":\"{today}\",\"size_hint\":null,\"folders\":[]}} \"chatbot-service 中的 markdown\" -> {{\"kinds\":[\"md\",\"markdown\"],\"keywords\":[],\"after\":null,\"before\":null,\"size_hint\":null,\"folders\":[\"chatbot-service\"]}} \"上个月那个很大的视频\" -> {{\"kinds\":[\"mov\",\"mp4\",\"mkv\"],\"keywords\":[],\"after\":\"{month_start}\",\"before\":\"{today}\",\"size_hint\":\"large\",\"folders\":[]}}",
+        cwd_display = cwd.display(),
+        yesterday = today - chrono::Duration::days(1),
+        month_start = today.with_day(1).unwrap_or(today),
     )
 }
 
@@ -99,6 +114,13 @@ pub fn parse_filter(reply: &str) -> anyhow::Result<AiFilter> {
     let mut filter: AiFilter = serde_json::from_str(json)?;
     filter.kinds = normalize_kinds(&filter.kinds);
     filter.keywords.retain(|k| !k.trim().is_empty());
+    filter.folders = filter
+        .folders
+        .iter()
+        .map(|f| f.trim().trim_matches('/').to_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+    filter.folders.dedup();
     Ok(filter)
 }
 
@@ -114,8 +136,11 @@ fn normalize_kinds(kinds: &[String]) -> Vec<String> {
 }
 
 /// Call the chat endpoint and return the filter for `query`.
-pub fn interpret(query: &str, cfg: &LlmConfig) -> anyhow::Result<AiFilter> {
-    let today = Local::now().date_naive();
+pub fn interpret(
+    query: &str,
+    cfg: &LlmConfig,
+    context: &SearchContext,
+) -> anyhow::Result<AiFilter> {
     let url = format!(
         "{}/chat/completions",
         cfg.base_url_or_default().trim_end_matches('/')
@@ -124,7 +149,7 @@ pub fn interpret(query: &str, cfg: &LlmConfig) -> anyhow::Result<AiFilter> {
         "model": cfg.model_or_default(),
         "temperature": 0,
         "messages": [
-            {"role": "system", "content": system_prompt(today)},
+            {"role": "system", "content": system_prompt(context.today, &context.cwd)},
             {"role": "user", "content": query}
         ]
     });
@@ -161,6 +186,48 @@ pub fn interpret(query: &str, cfg: &LlmConfig) -> anyhow::Result<AiFilter> {
     parse_filter(&content)
 }
 
+/// How many levels above the current folder are searched for a named folder.
+pub const MAX_SCOPE_UP: usize = 6;
+
+/// Locate the folders a filter scoped itself to.
+///
+/// Walks up from `base` (inclusive) looking for direct children whose name
+/// contains one of `folders`; the first level with a hit wins. Returns the
+/// index root and the matched folder paths.
+pub fn resolve_scope(base: &Path, folders: &[String]) -> Option<(PathBuf, Vec<PathBuf>)> {
+    if folders.is_empty() {
+        return None;
+    }
+    let needles: Vec<String> = folders
+        .iter()
+        .map(|f| f.trim().to_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+    if needles.is_empty() {
+        return None;
+    }
+    for (level, root) in base.ancestors().take(MAX_SCOPE_UP + 1).enumerate() {
+        let _ = level;
+        let Ok(read) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let matches: Vec<PathBuf> = read
+            .flatten()
+            .filter(|e| {
+                e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && needles
+                        .iter()
+                        .any(|n| e.file_name().to_string_lossy().to_lowercase().contains(n))
+            })
+            .map(|e| e.path())
+            .collect();
+        if !matches.is_empty() {
+            return Some((root.to_path_buf(), matches));
+        }
+    }
+    None
+}
+
 /// Build the local index for `root` to apply a filter to.
 pub fn build_index(root: &Path, include_hidden: bool) -> Vec<FileEntry> {
     collect_entries(root, MAX_INDEX_ENTRIES, include_hidden)
@@ -169,8 +236,20 @@ pub fn build_index(root: &Path, include_hidden: bool) -> Vec<FileEntry> {
 /// Score every entry against the filter; only positive matches are kept,
 /// best first. `today` is passed in for deterministic tests.
 pub fn apply_filter(entries: &[FileEntry], filter: &AiFilter, today: NaiveDate) -> Vec<FileEntry> {
+    apply_filter_in(entries, filter, today, &[])
+}
+
+/// Like [`apply_filter`], but restricts results to `scope` when it is
+/// non-empty (the folders the request named).
+pub fn apply_filter_in(
+    entries: &[FileEntry],
+    filter: &AiFilter,
+    today: NaiveDate,
+    scope: &[PathBuf],
+) -> Vec<FileEntry> {
     let mut scored: Vec<(i64, FileEntry)> = entries
         .iter()
+        .filter(|e| scope.is_empty() || scope.iter().any(|s| e.path.starts_with(s)))
         .filter_map(|e| {
             let score = score_entry(e, filter, today);
             (score > 0).then(|| (score, e.clone()))
@@ -308,6 +387,7 @@ mod tests {
             after: Some(today - chrono::Duration::days(1)),
             before: Some(today),
             size_hint: None,
+            folders: vec![],
         };
         let hits = apply_filter(&entries, &filter, today);
         // Only the presentation from yesterday; the 40-day-old one and the
@@ -331,6 +411,7 @@ mod tests {
             after: None,
             before: None,
             size_hint: None,
+            folders: vec![],
         };
         let hits = apply_filter(&entries, &filter, today);
         assert_eq!(hits.len(), 1);
@@ -353,10 +434,66 @@ mod tests {
             after: None,
             before: None,
             size_hint: Some("large".into()),
+            folders: vec![],
         };
         let hits = apply_filter(&entries, &filter, today);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "big.mov");
+    }
+
+    #[test]
+    fn named_folder_is_found_by_walking_up() {
+        let base = std::env::temp_dir().join(format!("explorer-ai-scope-{}", std::process::id()));
+        let project = base.join("chatbot-service").join("src");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(base.join("other-project")).unwrap();
+        // From deep inside another branch, the named folder is found in the
+        // common ancestor.
+        let elsewhere = base.join("other-project").join("nested");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (root, matched) = resolve_scope(&elsewhere, &["chatbot-service".into()]).unwrap();
+        assert_eq!(root, base);
+        assert_eq!(matched, [base.join("chatbot-service")]);
+
+        // No match -> None.
+        assert!(resolve_scope(&elsewhere, &["does-not-exist".into()]).is_none());
+        // Empty list -> None (the caller keeps the current folder).
+        assert!(resolve_scope(&elsewhere, &[]).is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scope_restricts_results_to_the_named_folder() {
+        let today = Local::now().date_naive();
+        let base = Path::new("/Users/me/work");
+        let project = base.join("chatbot-service");
+        let mut a = entry("README.md", "md", 1, 100);
+        a.path = project.join("README.md");
+        let mut b = entry("notes.md", "md", 1, 100);
+        b.path = base.join("other/notes.md");
+        let entries = vec![a, b];
+        let filter = AiFilter {
+            kinds: vec!["md".into()],
+            ..Default::default()
+        };
+        assert_eq!(apply_filter(&entries, &filter, today).len(), 2);
+        let scoped = apply_filter_in(&entries, &filter, today, &[project]);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(
+            scoped[0].path,
+            Path::new("/Users/me/work/chatbot-service/README.md")
+        );
+    }
+
+    #[test]
+    fn prompt_mentions_folders_and_current_directory() {
+        let p = system_prompt(
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            Path::new("/Users/me/work"),
+        );
+        assert!(p.contains("/Users/me/work"));
+        assert!(p.contains("chatbot-service"));
+        assert!(p.contains("folders"));
     }
 
     #[test]
