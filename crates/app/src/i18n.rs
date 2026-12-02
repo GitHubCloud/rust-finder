@@ -16,14 +16,6 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// The language's own name, as shown in the language menu.
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Lang::En => "English",
-            Lang::ZhHans => "简体中文",
-        }
-    }
-
     /// Pick the language for a BCP-47 / POSIX locale code (`zh_CN.UTF-8`,
     /// `zh-Hans-CN`, `en_US`, …).
     pub fn for_locale(code: &str) -> Lang {

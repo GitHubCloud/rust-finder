@@ -11,6 +11,7 @@ mod explorer;
 mod history;
 mod i18n;
 mod icons;
+mod menus;
 mod selection;
 mod text_input;
 mod theme;
@@ -22,6 +23,9 @@ use crate::explorer::Explorer;
 fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         theme::init(cx);
+        menus::bind_keys(cx);
+        cx.on_action(|_: &menus::Quit, cx| cx.quit());
+        cx.on_action(|_: &menus::Hide, cx| cx.hide());
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         cx.open_window(
             WindowOptions {

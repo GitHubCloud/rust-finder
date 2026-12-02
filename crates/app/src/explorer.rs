@@ -18,12 +18,30 @@ use gpui::{
     Stateful, StyleRefinement, Subscription, Task, TouchPhase, Window,
 };
 
+use crate::menus::*;
 use crate::tr;
+use gpui::rgb;
+
+/// Attach a typed `on_action` listener for every menu-bar action, all routed
+/// to [`Explorer::on_menu_named`] by name.
+macro_rules! wire_menu_actions {
+    ($el:expr, $cx:expr; $($ty:ident),* $(,)?) => {{
+        let el = $el;
+        $(
+            let el = el.on_action($cx.listener(move |this: &mut Explorer, _: &$ty, w, cx| {
+                this.on_menu_named(stringify!($ty), w, cx)
+            }));
+        )*
+        el
+    }};
+}
+
 use crate::{
     config::{AppearanceSetting, Config, LangSetting},
     history::History,
     i18n::{self, Tr},
     icons::{IconCache, IconKey, INSPECTOR_ICON, ROW_ICON},
+    menus::{self, MenuState},
     selection::{SelectModifiers, Selection},
     text_input::{TextInput, TextInputEvent},
     theme::{self, Theme},
@@ -155,10 +173,6 @@ enum MenuAction {
     Trash,
     NewFolder,
     SelectAll,
-    /// Pin the appearance or go back to following the system.
-    Appearance(AppearanceSetting),
-    /// Pin the UI language or follow the system.
-    Language(LangSetting),
 }
 
 #[derive(Debug, Clone)]
@@ -168,8 +182,6 @@ struct MenuItem {
     enabled: bool,
     /// Draw a separator line above this item.
     separator: bool,
-    /// Show a check mark (settings-style items).
-    checked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -238,8 +250,6 @@ pub struct Explorer {
     show_shortcuts: bool,
     /// Persisted preferences (appearance, language).
     config: Config,
-    /// Where the settings menu was opened, so it can be reopened in place.
-    settings_anchor: Option<Point<Pixels>>,
     /// Two-finger swipe in progress.
     swipe: Option<Swipe>,
     /// Column view: the folder the columns start from. Navigating to a
@@ -348,7 +358,6 @@ impl Explorer {
             grid_cell: 112.0,
             show_shortcuts: false,
             config,
-            settings_anchor: None,
             swipe: None,
             column_root: start.clone(),
             column_cache: HashMap::new(),
@@ -356,6 +365,7 @@ impl Explorer {
             column_strip_scroll: ScrollHandle::new(),
             column_count_seen: 0,
         };
+        this.refresh_menus(cx);
         this.load_dir(start, cx);
         this
     }
@@ -431,17 +441,20 @@ impl Explorer {
     /// Navigate somewhere new (records history).
     pub fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.history.push(path.clone());
+        self.refresh_menus(cx);
         self.load_dir(path, cx);
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.history.go_back() {
+            self.refresh_menus(cx);
             self.load_dir(path, cx);
         }
     }
 
     pub fn go_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.history.go_forward() {
+            self.refresh_menus(cx);
             self.load_dir(path, cx);
         }
     }
@@ -485,7 +498,6 @@ impl Explorer {
         self.selection.clear();
         self.rename = None;
         self.menu = None;
-        self.settings_anchor = None;
         self.pending_select.clear();
         if self.is_searching() || self.search_hits.is_some() {
             self.search_hits = None;
@@ -568,6 +580,7 @@ impl Explorer {
             .cursor()
             .and_then(|i| self.entries.get(i))
             .map(|e| e.path.clone());
+        self.refresh_menus(cx);
         self.sort_entries_in_place();
         self.selection.clear();
         for path in selected {
@@ -965,7 +978,6 @@ impl Explorer {
             label,
             enabled,
             separator,
-            checked: false,
         };
         let items = if on_entry {
             vec![
@@ -1044,22 +1056,6 @@ impl Explorer {
         cx.notify();
     }
 
-    fn open_settings_menu(
-        &mut self,
-        anchor: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.commit_rename_on_blur(cx);
-        self.focus_handle.focus(window, cx);
-        self.settings_anchor = Some(anchor);
-        self.menu = Some(ContextMenu {
-            anchor,
-            items: settings_menu_items(&self.config),
-        });
-        cx.notify();
-    }
-
     fn on_row_right_click(
         &mut self,
         index: usize,
@@ -1103,8 +1099,6 @@ impl Explorer {
             MenuAction::Trash => self.trash_selected(cx),
             MenuAction::NewFolder => self.new_folder(cx),
             MenuAction::SelectAll => self.select_all(cx),
-            MenuAction::Appearance(setting) => self.set_appearance(setting, cx),
-            MenuAction::Language(setting) => self.set_language(setting, cx),
         }
     }
 
@@ -1116,26 +1110,82 @@ impl Explorer {
             AppearanceSetting::Dark => Some(gpui::WindowAppearance::Dark),
         });
         let _ = self.config.save();
-        self.open_settings_menu_again(cx);
+        self.refresh_menus(cx);
+        cx.notify();
     }
 
     fn set_language(&mut self, setting: LangSetting, cx: &mut Context<Self>) {
         self.config.language = setting;
         i18n::set_lang(self.config.effective_lang());
         let _ = self.config.save();
-        self.open_settings_menu_again(cx);
+        self.refresh_menus(cx);
+        cx.notify();
     }
 
-    /// After toggling a setting, reopen the menu at the same place so the
-    /// check marks update and the user can pick again.
-    fn open_settings_menu_again(&mut self, cx: &mut Context<Self>) {
-        // Keep the anchor: the user may toggle several settings in a row.
-        if let Some(anchor) = self.settings_anchor {
-            self.menu = Some(ContextMenu {
-                anchor,
-                items: settings_menu_items(&self.config),
-            });
-            cx.notify();
+    /// Snapshot of what the menu bar shows as state.
+    fn menu_state(&self) -> MenuState {
+        MenuState {
+            appearance: self.config.appearance,
+            language: self.config.language,
+            view_mode: match self.view_mode {
+                ViewMode::List => menus::ViewModeAction::List,
+                ViewMode::Grid => menus::ViewModeAction::Icon,
+                ViewMode::Column => menus::ViewModeAction::Column,
+            },
+            sort: self.sort,
+            show_hidden: self.show_hidden,
+            can_go_back: self.history.can_go_back(),
+            can_go_forward: self.history.can_go_forward(),
+        }
+    }
+
+    /// Rebuild the native menu bar (check marks, enabled Back/Forward).
+    fn refresh_menus(&self, cx: &mut Context<Self>) {
+        menus::install(cx, &self.menu_state());
+    }
+
+    /// Handle an action dispatched from the native menu bar, by name.
+    fn on_menu_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match name {
+            "NewFolder" => self.new_folder(cx),
+            "Rename" => {
+                if let Some(i) = self.selection.single() {
+                    self.start_rename(i, window, cx);
+                }
+            }
+            "MoveToTrash" => self.trash_selected(cx),
+            "Cut" => self.cut_selected(cx),
+            "Copy" => self.copy_selected(cx),
+            "Paste" => self.paste(cx),
+            "SelectAll" => self.select_all(cx),
+            "ToggleHidden" => self.toggle_hidden(cx),
+            "ListView" => self.set_view_mode(ViewMode::List, cx),
+            "IconView" => self.set_view_mode(ViewMode::Grid, cx),
+            "ColumnView" => self.set_view_mode(ViewMode::Column, cx),
+            "SortByName" => self.set_sort(SortKey::Name, cx),
+            "SortBySize" => self.set_sort(SortKey::Size, cx),
+            "SortByKind" => self.set_sort(SortKey::Kind, cx),
+            "SortByModified" => self.set_sort(SortKey::Modified, cx),
+            "AppearanceSystem" => self.set_appearance(AppearanceSetting::System, cx),
+            "AppearanceLight" => self.set_appearance(AppearanceSetting::Light, cx),
+            "AppearanceDark" => self.set_appearance(AppearanceSetting::Dark, cx),
+            "LangSystem" => self.set_language(LangSetting::System, cx),
+            "LangEnglish" => self.set_language(LangSetting::En, cx),
+            "LangChinese" => self.set_language(LangSetting::ZhHans, cx),
+            "ShowShortcuts" => {
+                self.show_shortcuts = !self.show_shortcuts;
+                cx.notify();
+            }
+            "GoBack" => self.go_back(cx),
+            "GoForward" => self.go_forward(cx),
+            "GoUp" => self.go_up(cx),
+            "Search" => self.focus_search(window, cx),
+            "ZoomIn" => self.zoom_grid(1.0, cx),
+            "ZoomOut" => self.zoom_grid(-1.0, cx),
+            "Minimize" => window.minimize_window(),
+            "Zoom" => window.zoom_window(),
+            "CloseWindow" => window.remove_window(),
+            _ => {}
         }
     }
 
@@ -1283,6 +1333,7 @@ impl Explorer {
 
     fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         self.show_hidden = !self.show_hidden;
+        self.refresh_menus(cx);
         let dir = self.current_dir.clone();
         self.load_dir(dir, cx);
     }
@@ -1887,6 +1938,7 @@ impl Explorer {
 
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
+            self.refresh_menus(cx);
             self.view_mode = mode;
             self.rename = None;
             self.reveal_cursor();
@@ -1999,7 +2051,6 @@ impl Explorer {
                     if self.menu.take().is_none() {
                         self.selection.clear();
                     }
-                    self.settings_anchor = None;
                     cx.notify();
                 }
                 _ => {}
@@ -2089,12 +2140,47 @@ impl Render for Explorer {
                 .into_any_element()
         });
 
-        div()
+        let root = div()
             .id("root")
             .track_focus(&focus_handle)
             .key_context("Explorer")
-            .on_key_down(cx.listener(Self::handle_key))
-            .on_scroll(cx.listener(Self::on_scroll_wheel))
+            .on_key_down(cx.listener(Self::handle_key));
+        let root = wire_menu_actions!(
+            root,
+            cx;
+            NewFolder,
+            Rename,
+            MoveToTrash,
+            Cut,
+            Copy,
+            Paste,
+            SelectAll,
+            ToggleHidden,
+            ListView,
+            IconView,
+            ColumnView,
+            SortByName,
+            SortBySize,
+            SortByKind,
+            SortByModified,
+            AppearanceSystem,
+            AppearanceLight,
+            AppearanceDark,
+            LangSystem,
+            LangEnglish,
+            LangChinese,
+            ShowShortcuts,
+            GoBack,
+            GoForward,
+            GoUp,
+            Search,
+            ZoomIn,
+            ZoomOut,
+            Minimize,
+            Zoom,
+            CloseWindow,
+        );
+        root.on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, move |_e, window, cx| {
                 let focus_handle = focus_handle_for_click.clone();
                 // Clicking anywhere in the window brings keyboard focus back.
@@ -2209,8 +2295,6 @@ impl Explorer {
                     })
             }))
             .child(div().flex_1())
-            .child(self.render_settings_button(t, cx))
-            .child(div().w_2())
             .child(self.render_view_toggle(t, cx))
             .child(div().w_2())
             .child(
@@ -2317,35 +2401,91 @@ impl Explorer {
             ))
     }
 
-    /// The ⚙ button that opens the settings menu (appearance, language).
-    fn render_settings_button(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The light/dark pill switch at the bottom of the sidebar. Mirrors the
+    /// effective appearance; clicking pins the opposite one.
+    fn render_appearance_switch(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let label = tr!("Settings", "设置").to_string();
+        let dark = matches!(
+            theme::effective_appearance(cx),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let width = px(58.0);
+        let height = px(32.0);
+        let knob = px(26.0);
+        let knob_x = if dark {
+            px(2.0)
+        } else {
+            width - knob - px(2.0)
+        };
+        let (bg, knob_bg, icon_bg) = if dark {
+            (rgb(0x1c1c1e), rgb(0xffffff), rgb(0x3a3a3c))
+        } else {
+            (rgb(0xececee), rgb(0x2c2c2e), rgb(0xc7c7cc))
+        };
         div()
-            .id("settings-button")
+            .id("appearance-switch")
             .tooltip(move |_w, cx| {
                 cx.new(|_| TooltipLabel {
-                    text: SharedString::from(label.clone()),
+                    text: SharedString::from(tr!(
+                        "Switch between light and dark appearance",
+                        "切换浅色 / 深色外观"
+                    )),
                 })
                 .into()
             })
-            .size(px(26.0))
-            .flex()
-            .justify_center()
-            .items_center()
-            .rounded_md()
-            .bg(t.background)
+            .w(width)
+            .h(height)
+            .flex_shrink_0()
+            .relative()
+            .rounded_full()
+            .bg(bg)
             .border_1()
             .border_color(t.border)
-            .text_color(t.secondary_text)
             .cursor_pointer()
-            .hover(move |s: StyleRefinement| s.bg(t.hover))
-            .on_click(move |_e, window, cx| {
+            .hover(move |s: StyleRefinement| s.border_color(t.accent))
+            .on_click(move |_e, _w, cx| {
                 this.update(cx, |this, cx| {
-                    this.open_settings_menu(window.mouse_position(), window, cx)
+                    let next = if dark {
+                        AppearanceSetting::Light
+                    } else {
+                        AppearanceSetting::Dark
+                    };
+                    this.set_appearance(next, cx);
                 });
             })
-            .child("⚙")
+            // Moon on the right, sun on the left.
+            .child(
+                div()
+                    .absolute()
+                    .right(px(9.0))
+                    .top(px(6.0))
+                    .text_base()
+                    .text_color(if dark { rgb(0xf5f5f7) } else { icon_bg })
+                    .child("☾"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(9.0))
+                    .top(px(6.0))
+                    .text_base()
+                    .text_color(if dark { icon_bg } else { rgb(0x1d1d1f) })
+                    .child("☀"),
+            )
+            .child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        "appearance-knob".into(),
+                        dark as u64,
+                    ))
+                    .absolute()
+                    .left(knob_x)
+                    .top(px(2.0))
+                    .size(knob)
+                    .rounded_full()
+                    .bg(knob_bg)
+                    .shadow_sm(),
+            )
     }
 
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2422,6 +2562,8 @@ impl Explorer {
             .border_color(t.border)
             .child(sidebar_section(tr!("Favorites", "个人收藏"), t, favorites))
             .child(sidebar_section(tr!("Locations", "位置"), t, locations))
+            .child(div().flex_1())
+            .child(self.render_appearance_switch(t, cx))
     }
 
     fn render_content(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3118,11 +3260,7 @@ impl Explorer {
                                         });
                                     })
                             })
-                            .child(format!(
-                                "{}{}",
-                                if item.checked { "✓  " } else { "    " },
-                                item.label
-                            )),
+                            .child(item.label.clone()),
                     )
             })
             .collect::<Vec<_>>();
@@ -3137,7 +3275,6 @@ impl Explorer {
                 cx.stop_propagation();
                 this_close.update(cx, |this, cx| {
                     this.menu = None;
-                    this.settings_anchor = None;
                     cx.notify();
                 });
             })
@@ -3145,7 +3282,6 @@ impl Explorer {
                 cx.stop_propagation();
                 this_close_r.update(cx, |this, cx| {
                     this.menu = None;
-                    this.settings_anchor = None;
                     cx.notify();
                 });
             })
@@ -3529,57 +3665,11 @@ fn shortcut_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
                 ("Click headers", tr!("Sort columns", "按列排序")),
                 ("Right-click", tr!("Context menu", "右键菜单")),
                 ("⌘/  ·  ?", tr!("This overview", "本快捷键总览")),
+                (
+                    "⌘Q  ·  ⌘H  ·  ⌘W",
+                    tr!("Quit · hide · close window", "退出 · 隐藏 · 关闭窗口"),
+                ),
             ],
-        ),
-    ]
-}
-
-/// The settings menu: appearance and language, each with a "follow the
-/// system" option. The active option carries a check mark.
-fn settings_menu_items(config: &Config) -> Vec<MenuItem> {
-    let check = |action, label: String, checked, separator| MenuItem {
-        action,
-        label,
-        enabled: true,
-        separator,
-        checked,
-    };
-    vec![
-        check(
-            MenuAction::Appearance(AppearanceSetting::System),
-            tr!("Appearance: System", "外观：跟随系统").to_string(),
-            config.appearance == AppearanceSetting::System,
-            false,
-        ),
-        check(
-            MenuAction::Appearance(AppearanceSetting::Light),
-            tr!("Appearance: Light", "外观：浅色").to_string(),
-            config.appearance == AppearanceSetting::Light,
-            false,
-        ),
-        check(
-            MenuAction::Appearance(AppearanceSetting::Dark),
-            tr!("Appearance: Dark", "外观：深色").to_string(),
-            config.appearance == AppearanceSetting::Dark,
-            false,
-        ),
-        check(
-            MenuAction::Language(LangSetting::System),
-            tr!("Language: System", "语言：跟随系统").to_string(),
-            config.language == LangSetting::System,
-            true,
-        ),
-        check(
-            MenuAction::Language(LangSetting::En),
-            format!("Language: {}", i18n::Lang::En.display_name()),
-            config.language == LangSetting::En,
-            false,
-        ),
-        check(
-            MenuAction::Language(LangSetting::ZhHans),
-            format!("语言：{}", i18n::Lang::ZhHans.display_name()),
-            config.language == LangSetting::ZhHans,
-            false,
         ),
     ]
 }
