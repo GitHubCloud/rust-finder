@@ -20,10 +20,10 @@ cp target/release/RustFinder "$APP/Contents/MacOS/RustFinder"
 cp packaging/Info.plist "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# App icon: generate the iconset once, then convert to icns.
-if [[ ! -f packaging/rust-finder.icns ]]; then
+# App icon: mask + downscale the source artwork into an iconset, then icns.
+if [[ ! -f packaging/rust-finder.icns || packaging/icon-source.png -nt packaging/rust-finder.icns ]]; then
   rm -rf packaging/rust-finder.iconset
-  cargo run -q -p rust-finder-platform --example make_icon -- packaging/rust-finder.iconset
+  cargo run -q -p rust-finder-platform --example make_iconset -- packaging/icon-source.png packaging/rust-finder.iconset
   iconutil -c icns packaging/rust-finder.iconset -o packaging/rust-finder.icns
 fi
 cp packaging/rust-finder.icns "$APP/Contents/Resources/rust-finder.icns"

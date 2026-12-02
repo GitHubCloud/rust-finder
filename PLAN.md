@@ -209,3 +209,5 @@
 - [x] 配置目录迁移：`~/Library/Application Support/Explorer` → `RustFinder`，首次启动自动搬运（含 API Key）
 - [x] 新图标：程序化绘制（访达蓝 + 白色文件夹 + Ferris 的眼睛与钳子 + 微笑）
 - [x] 窗口标题、菜单栏文案、日志前缀（`[rust-finder]`）、启动目录环境变量 `RUST_FINDER_START_DIR`
+- [x] 图标换成透明背景的 Ferris 版本；`make_iconset` 自动识别透明素材
+- [x] 双语文档：`README.md`（英文）与 `README-zh.md`（中文），覆盖功能、架构、AI 搜索原理、快捷键、打包、限制与排错
