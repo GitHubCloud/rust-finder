@@ -11,6 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
+use explorer_core::ai::LlmConfig;
 
 /// Whether the UI follows the system appearance or is pinned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -34,11 +35,26 @@ pub enum LangSetting {
     ZhHans,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub appearance: AppearanceSetting,
     pub language: LangSetting,
+    /// Chat endpoint for AI semantic search.
+    pub llm: LlmConfig,
+    /// Whether the AI toggle in the search box is on. `None` until the user
+    /// first toggles it; then it defaults to on whenever a key is configured.
+    pub ai_search: Option<bool>,
+    /// Set once the first-run invitation has been shown (answered or skipped);
+    /// it is never shown again.
+    pub onboarding_done: bool,
+}
+
+impl Config {
+    /// Effective AI toggle state.
+    pub fn ai_search_enabled(&self) -> bool {
+        self.llm.is_configured() && self.ai_search.unwrap_or(true)
+    }
 }
 
 impl Config {
@@ -107,6 +123,7 @@ mod tests {
         let cfg = Config {
             appearance: AppearanceSetting::Dark,
             language: LangSetting::ZhHans,
+            ..Default::default()
         };
         cfg.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), cfg);

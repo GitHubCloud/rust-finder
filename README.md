@@ -33,7 +33,7 @@
 
 ## 功能
 
-### 已实现（M1 – M5）
+### 已实现（M1 – M6 + v0.2 进行中）
 
 | 功能 | 说明 |
 |---|---|
@@ -76,7 +76,11 @@
 
 | 多语言 | 简体中文 / English；默认跟随系统 `LANG`，可在 ⚙ 设置菜单中固定（即时生效） |
 | 外观 | 跟随系统 / 浅色 / 深色，⚙ 设置菜单切换，即时生效并持久化 |
-| 设置 | 保存在 `~/Library/Application Support/Explorer/config.json`，损坏或缺失时回退默认值 |
+| 设置 | 保存在 `~/Library/Application Support/Explorer/config.json`（外观、语言、LLM Key、AI 开关、引导标记），损坏或缺失时回退默认值 |
+
+| AI 语义搜索 | 搜索框右侧 ✨ 开关；开启后用自然语言描述（如“我昨天做的那个PPT”），LLM 把它转成结构化过滤条件（类型 / 关键词 / 日期范围 / 大小），**在本机**对当前目录的索引（≤2 万条）打分排序——只有查询本身离开电脑，文件列表不上传 |
+| LLM 配置 | 首次启动弹出引导，保存或“稍后配置”后不再弹出；随时可在 菜单栏 › 设置 › AI 搜索设置 中配置。OpenAI 兼容接口（Base URL + 模型可填，默认 OpenAI gpt-4o-mini；DeepSeek、Moonshot、Ollama 均可）。Key 保存在本机 `config.json` |
+| AI 开关记忆 | 有 Key 时默认开启，之后记住用户最后的开关状态；没有 Key 时按钮禁用，点击提示需要配置并打开设置 |
 
 ### 规划中
 
@@ -251,6 +255,7 @@ file-explorer/
 | 模糊匹配 | `fuzzy-matcher`（已引入） |
 | 并行目录遍历 | `ignore`（已引入） |
 | 时间格式化 | `chrono`（已引入） |
+| LLM 调用 | `ureq`（OpenAI 兼容 chat 接口，后台线程） |
 
 ---
 

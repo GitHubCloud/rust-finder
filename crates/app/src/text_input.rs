@@ -78,6 +78,18 @@ impl TextInput {
         &self.content
     }
 
+    /// Replace the whole text with the cursor at the end (used to fill a
+    /// dialog field programmatically).
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_string();
+        self.selected_range = self.content.len()..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.needs_sync = true;
+        cx.emit(TextInputEvent::Changed(self.content.clone()));
+        cx.notify();
+    }
+
     /// Replace the whole text and drop the selection. Used to clear a search
     /// box programmatically. The platform input handler is re-synced on the
     /// next render (it needs the window).

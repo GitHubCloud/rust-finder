@@ -6,6 +6,7 @@ use std::{collections::HashMap, path::PathBuf, process::Command, rc::Rc, time::D
 use futures::channel::mpsc;
 use notify::Watcher as _;
 
+use explorer_core::ai::{self, AiFilter, LlmConfig};
 use explorer_core::search::{self, SearchHit};
 use explorer_core::{
     format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
@@ -52,6 +53,8 @@ const MENU_WIDTH: f32 = 210.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 /// Pause after the last keystroke before a search runs.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// AI search waits longer: each query costs a model call.
+const AI_SEARCH_DEBOUNCE: Duration = Duration::from_millis(700);
 /// Sidebar + inspector widths, for computing how many grid cells fit.
 const SIDE_PANELS: f32 = 190.0 + 230.0;
 /// Grid cell size range for ⌘+ / ⌘-.
@@ -260,6 +263,16 @@ pub struct Explorer {
     column_scroll: HashMap<PathBuf, ListState>,
     /// Scroll handle of the horizontally scrolling column strip.
     column_strip_scroll: ScrollHandle,
+    // ---- AI search settings dialog ----
+    llm_key: Entity<TextInput>,
+    llm_base: Entity<TextInput>,
+    llm_model: Entity<TextInput>,
+    /// Live contents of the dialog's fields.
+    llm_draft: LlmConfig,
+    _llm_subs: Vec<Subscription>,
+    show_llm_dialog: bool,
+    /// True while the dialog is the first-run invitation (different copy).
+    llm_dialog_first_run: bool,
     /// Number of columns rendered last frame; a growth scrolls the strip.
     column_count_seen: usize,
 }
@@ -305,6 +318,40 @@ impl Explorer {
             AppearanceSetting::Light => Some(gpui::WindowAppearance::Light),
             AppearanceSetting::Dark => Some(gpui::WindowAppearance::Dark),
         });
+        let llm_key = cx.new(|cx| TextInput::new(config.llm.api_key.clone(), 0..0, cx));
+        let llm_base = cx.new(|cx| TextInput::new(config.llm.base_url.clone(), 0..0, cx));
+        let llm_model = cx.new(|cx| TextInput::new(config.llm.model.clone(), 0..0, cx));
+        let llm_subs = vec![
+            cx.subscribe_in(
+                &llm_key,
+                window,
+                |this, input, e: &TextInputEvent, _w, cx| {
+                    if matches!(e, TextInputEvent::Changed(_)) {
+                        this.llm_draft.api_key = input.read(cx).text().to_string();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &llm_base,
+                window,
+                |this, input, e: &TextInputEvent, _w, cx| {
+                    if matches!(e, TextInputEvent::Changed(_)) {
+                        this.llm_draft.base_url = input.read(cx).text().to_string();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &llm_model,
+                window,
+                |this, input, e: &TextInputEvent, _w, cx| {
+                    if matches!(e, TextInputEvent::Changed(_)) {
+                        this.llm_draft.model = input.read(cx).text().to_string();
+                    }
+                },
+            ),
+        ];
+        let llm_draft = config.llm.clone();
+        let show_llm_dialog = !config.onboarding_done;
         let search_input = cx.new(|cx| TextInput::new("", 0..0, cx));
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -362,6 +409,13 @@ impl Explorer {
             column_cache: HashMap::new(),
             column_scroll: HashMap::new(),
             column_strip_scroll: ScrollHandle::new(),
+            llm_key,
+            llm_base,
+            llm_model,
+            llm_draft,
+            _llm_subs: llm_subs,
+            show_llm_dialog,
+            llm_dialog_first_run: show_llm_dialog,
             column_count_seen: 0,
         };
         this.refresh_menus(cx);
@@ -382,10 +436,22 @@ impl Explorer {
         self.search_query = (!query.is_empty()).then_some(query);
         self.search_generation += 1;
         let generation = self.search_generation;
+        let ai = self.config.ai_search_enabled();
+        let debounce = if ai {
+            AI_SEARCH_DEBOUNCE
+        } else {
+            SEARCH_DEBOUNCE
+        };
         self.search_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
-            this.update(cx, |this, cx| this.run_search(generation, cx))
-                .ok();
+            cx.background_executor().timer(debounce).await;
+            this.update(cx, |this, cx| {
+                if ai {
+                    this.run_ai_search(generation, cx)
+                } else {
+                    this.run_search(generation, cx)
+                }
+            })
+            .ok();
         }));
     }
 
@@ -428,6 +494,157 @@ impl Explorer {
             .ok();
         })
         .detach();
+    }
+
+    /// Toggle AI search from the ✨ button. Without a key it explains what is
+    /// needed and opens the settings dialog instead.
+    fn toggle_ai_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.llm.is_configured() {
+            self.show_notice(
+                tr!(
+                    "AI search needs an LLM API key — configure it in Settings",
+                    "AI 搜索需要先配置 LLM API Key"
+                ),
+                NoticeKind::Error,
+                cx,
+            );
+            self.open_llm_dialog(false, window, cx);
+            return;
+        }
+        let next = !self.config.ai_search_enabled();
+        self.config.ai_search = Some(next);
+        let _ = self.config.save();
+        self.show_notice(
+            if next {
+                tr!("AI search on", "AI 搜索已开启").to_string()
+            } else {
+                tr!("AI search off", "AI 搜索已关闭").to_string()
+            },
+            NoticeKind::Info,
+            cx,
+        );
+        // Re-run the current query the new way.
+        if let Some(q) = self.search_query.take() {
+            self.on_search_changed(q, cx);
+        }
+        cx.notify();
+    }
+
+    /// AI semantic search: the model turns the query into a filter, which is
+    /// applied to a local index. Only the query leaves the machine.
+    fn run_ai_search(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if generation != self.search_generation {
+            return;
+        }
+        let Some(query) = self.search_query.clone() else {
+            self.search_hits = None;
+            self.reload(cx);
+            return;
+        };
+        let root = self.current_dir.clone();
+        let cfg = self.config.llm.clone();
+        let show_hidden = self.show_hidden;
+        self.load_generation += 1;
+        self.selection.clear();
+        self.rename = None;
+        self.load_state = LoadState::Loading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let index = cx
+                .background_spawn(async move { ai::build_index(&root, show_hidden) })
+                .await;
+            let filter = cx
+                .background_spawn(async move { ai::interpret(&query, &cfg) })
+                .await;
+            this.update(cx, |this, cx| {
+                if generation != this.search_generation || !this.is_searching() {
+                    return;
+                }
+                let filter = match filter {
+                    Ok(f) => f,
+                    Err(err) => {
+                        this.show_notice(
+                            format!("{}: {err}", tr!("AI search failed", "AI 搜索失败")),
+                            NoticeKind::Error,
+                            cx,
+                        );
+                        // Fall back to the plain fuzzy search for this query.
+                        AiFilter::default()
+                    }
+                };
+                let today = chrono::Local::now().date_naive();
+                let matched = ai::apply_filter(&index, &filter, today);
+                let root = this.current_dir.clone();
+                let hits: Vec<SearchHit> = matched
+                    .into_iter()
+                    .map(|entry| {
+                        let display_path = match entry.path.strip_prefix(&root) {
+                            Ok(rel) => rel.to_string_lossy().into_owned(),
+                            Err(_) => entry.path.to_string_lossy().into_owned(),
+                        };
+                        SearchHit {
+                            entry,
+                            display_path,
+                        }
+                    })
+                    .collect();
+                let len = hits.len();
+                this.entries = Rc::new(hits.iter().map(|h| h.entry.clone()).collect());
+                this.search_hits = Some(Rc::new(hits));
+                this.load_state = LoadState::Idle;
+                this.list_state
+                    .reset_with_uniform_height(len, px(ROW_HEIGHT));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_llm_dialog(&mut self, first_run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename_on_blur(cx);
+        self.llm_dialog_first_run = first_run;
+        self.llm_draft = self.config.llm.clone();
+        let (draft, key) = (self.llm_draft.clone(), self.llm_key.clone());
+        let base = self.llm_base.clone();
+        let model = self.llm_model.clone();
+        cx.defer(move |cx| {
+            for (input, text) in [
+                (key, draft.api_key),
+                (base, draft.base_url),
+                (model, draft.model),
+            ] {
+                input.update(cx, |input, cx| input.set_text(&text, cx));
+            }
+        });
+        self.show_llm_dialog = true;
+        let handle = self.llm_key.read(cx).focus_handle.clone();
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_llm_dialog(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if save {
+            self.config.llm = LlmConfig {
+                api_key: self.llm_draft.api_key.trim().to_string(),
+                base_url: self.llm_draft.base_url.trim().to_string(),
+                model: self.llm_draft.model.trim().to_string(),
+            };
+            if self.config.ai_search.is_none() {
+                self.config.ai_search = Some(self.config.llm.is_configured());
+            }
+        }
+        self.config.onboarding_done = true;
+        let _ = self.config.save();
+        self.show_llm_dialog = false;
+        self.focus_handle.focus(window, cx);
+        // The current query may need re-running under the new setting.
+        if save && self.is_searching() {
+            if let Some(q) = self.search_query.take() {
+                self.on_search_changed(q, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1179,6 +1396,7 @@ impl Explorer {
             "GoForward" => self.go_forward(cx),
             "GoUp" => self.go_up(cx),
             "Search" => self.focus_search(window, cx),
+            "LlmSettings" => self.open_llm_dialog(false, window, cx),
             "ZoomIn" => self.zoom_grid(1.0, cx),
             "ZoomOut" => self.zoom_grid(-1.0, cx),
             "Minimize" => window.minimize_window(),
@@ -1274,7 +1492,11 @@ impl Explorer {
         if self.is_searching() {
             self.search_generation += 1;
             let generation = self.search_generation;
-            self.run_search(generation, cx);
+            if self.config.ai_search_enabled() {
+                self.run_ai_search(generation, cx);
+            } else {
+                self.run_search(generation, cx);
+            }
             return;
         }
         let selected_paths: Vec<PathBuf> = self
@@ -2072,7 +2294,13 @@ impl Explorer {
 
     fn status_text(&self) -> String {
         match &self.load_state {
-            LoadState::Loading if self.is_searching() => tr!("Searching…", "正在搜索…").to_string(),
+            LoadState::Loading if self.is_searching() => {
+                if self.config.ai_search_enabled() {
+                    tr!("AI searching…", "AI 搜索中…").to_string()
+                } else {
+                    tr!("Searching…", "正在搜索…").to_string()
+                }
+            }
             LoadState::Loading => tr!("Loading…", "正在加载…").to_string(),
             LoadState::Failed(_) => {
                 tr!("Unable to display this folder", "无法显示此文件夹").to_string()
@@ -2080,7 +2308,11 @@ impl Explorer {
             LoadState::Idle if self.is_searching() => {
                 let n = self.entries.len();
                 let q = self.search_query.as_deref().unwrap_or("");
-                Tr::default().results_for(n, q)
+                if self.config.ai_search_enabled() {
+                    format!("{} · {}", tr!("AI", "AI"), Tr::default().results_for(n, q))
+                } else {
+                    Tr::default().results_for(n, q)
+                }
             }
             LoadState::Idle => {
                 let n = self.entries.len();
@@ -2175,6 +2407,7 @@ impl Render for Explorer {
             Search,
             ZoomIn,
             ZoomOut,
+            LlmSettings,
             Minimize,
             Zoom,
             CloseWindow,
@@ -2207,6 +2440,9 @@ impl Render for Explorer {
             .children(menu_layer)
             .when(self.show_shortcuts, |el| {
                 el.child(self.render_shortcuts(&theme, window, cx))
+            })
+            .when(self.show_llm_dialog, |el| {
+                el.child(self.render_llm_dialog(&theme, window, cx))
             })
     }
 }
@@ -2321,6 +2557,7 @@ impl Explorer {
                     })
                     .child("🔍")
                     .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(self.render_ai_toggle(t, cx))
                     .when(self.is_searching(), |el| {
                         el.child(
                             div()
@@ -2398,6 +2635,211 @@ impl Explorer {
                 ViewMode::Column,
                 tr!("Column view (⌘3)", "分栏视图 (⌘3)"),
             ))
+    }
+
+    /// ✨ in the search box: on/off when a key is configured, disabled grey
+    /// otherwise (clicking then explains what to do).
+    fn render_ai_toggle(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let configured = self.config.llm.is_configured();
+        let active = configured && self.config.ai_search_enabled();
+        let label = if !configured {
+            tr!(
+                "AI search: configure an API key",
+                "AI 搜索：需要配置 API Key"
+            )
+            .to_string()
+        } else if active {
+            tr!("AI search on", "AI 搜索已开启").to_string()
+        } else {
+            tr!("AI search off", "AI 搜索已关闭").to_string()
+        };
+        div()
+            .id("ai-toggle")
+            .tooltip(move |_w, cx| {
+                cx.new(|_| TooltipLabel {
+                    text: SharedString::from(label.clone()),
+                })
+                .into()
+            })
+            .size(px(20.0))
+            .flex()
+            .justify_center()
+            .items_center()
+            .rounded_full()
+            .text_xs()
+            .bg(if active { t.accent } else { t.background })
+            .text_color(if active {
+                t.on_selection
+            } else if configured {
+                t.text
+            } else {
+                t.disabled
+            })
+            .when(configured, |el| {
+                el.cursor_pointer()
+                    .hover(move |s: StyleRefinement| s.bg(t.hover))
+                    .on_click(move |_e, window, cx| {
+                        this.update(cx, |this, cx| this.toggle_ai_search(window, cx));
+                    })
+            })
+            .child("✨")
+    }
+
+    /// First-run invitation / settings dialog for the LLM endpoint.
+    fn render_llm_dialog(
+        &self,
+        t: &Theme,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let this = cx.entity();
+        let first_run = self.llm_dialog_first_run;
+        let field = |label: String, input: Entity<TextInput>, placeholder: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(t.secondary_text).child(label))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.background)
+                        .child(div().flex_1().min_w_0().child(input))
+                        .when(placeholder.is_empty(), |el| el),
+                )
+        };
+        let this_cancel = this.clone();
+        let this_save = this.clone();
+        div()
+            .id("llm-overlay")
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000066))
+            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_e, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("llm-card")
+                    .w(px(520.0))
+                    .p(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .bg(t.menu_bg)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .with_animation(
+                        "llm-card",
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
+                        |el, delta| el.opacity(delta),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child(if first_run {
+                                tr!(
+                                    "Set up AI search",
+                                    "设置 AI 语义搜索"
+                                )
+                            } else {
+                                tr!("AI Search Settings", "AI 搜索设置")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(t.secondary_text)
+                            .child(tr!(
+                                "Describe what you are looking for in plain language (e.g. “the PPT I made yesterday”) and an LLM turns it into a search. Any OpenAI-compatible API works; the key stays on this Mac. You can configure this later in Settings › AI Search.",
+                                "用自然语言描述要找的文件（如“我昨天做的那个PPT”），由 LLM 把它变成搜索条件。支持任何 OpenAI 兼容的接口；Key 只保存在本机。之后可在 菜单 › 设置 › AI 搜索设置 中配置。"
+                            )),
+                    )
+                    .child(field(
+                        tr!("API Key", "API Key").to_string(),
+                        self.llm_key.clone(),
+                        "",
+                    ))
+                    .child(field(
+                        tr!("Base URL (optional)", "Base URL（可选）").to_string(),
+                        self.llm_base.clone(),
+                        "",
+                    ))
+                    .child(field(
+                        tr!("Model (optional)", "模型（可选）").to_string(),
+                        self.llm_model.clone(),
+                        "",
+                    ))
+                    .child(
+                        div().text_xs().text_color(t.secondary_text).child(tr!(
+                            "Leave base URL and model empty for OpenAI (gpt-4o-mini). Examples: https://api.deepseek.com/v1 with model deepseek-chat; http://localhost:11434/v1 for Ollama.",
+                            "Base URL 和模型留空则使用 OpenAI（gpt-4o-mini）。例如：https://api.deepseek.com/v1 + deepseek-chat；Ollama 用 http://localhost:11434/v1。"
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("llm-cancel")
+                                    .px_3()
+                                    .h(px(30.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_color(t.text)
+                                    .hover(move |s: StyleRefinement| s.bg(t.hover))
+                                    .on_click(move |_e, window, cx| {
+                                        this_cancel.update(cx, |this, cx| {
+                                            this.close_llm_dialog(false, window, cx)
+                                        });
+                                    })
+                                    .child(if first_run {
+                                        tr!("Set up later", "稍后配置")
+                                    } else {
+                                        tr!("Cancel", "取消")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("llm-save")
+                                    .px_3()
+                                    .h(px(30.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(t.accent)
+                                    .text_color(t.on_selection)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .hover(move |s: StyleRefinement| s.opacity(0.9))
+                                    .on_click(move |_e, window, cx| {
+                                        this_save.update(cx, |this, cx| {
+                                            this.close_llm_dialog(true, window, cx)
+                                        });
+                                    })
+                                    .child(tr!("Save", "保存")),
+                            ),
+                    ),
+            )
     }
 
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {

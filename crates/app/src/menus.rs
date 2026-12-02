@@ -70,6 +70,7 @@ actions!(
         Search,
         ZoomIn,
         ZoomOut,
+        LlmSettings,
         Minimize,
         Zoom,
         CloseWindow,
@@ -193,6 +194,8 @@ pub fn install(cx: &mut App, s: &MenuState) {
         ]),
         // Explorer-specific settings live under "Explorer" in Help-like place
         Menu::new(t.pick("Settings", "设置")).items([
+            MenuItem::action(t.pick("AI Search…", "AI 搜索设置…"), LlmSettings),
+            MenuItem::separator(),
             MenuItem::submenu(
                 Menu::new(t.pick("Appearance", "外观")).items([
                     MenuItem::action(t.pick("System", "跟随系统"), AppearanceSystem)

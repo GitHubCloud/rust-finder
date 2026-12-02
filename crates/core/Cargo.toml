@@ -11,3 +11,6 @@ chrono.workspace = true
 trash.workspace = true
 fuzzy-matcher.workspace = true
 ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

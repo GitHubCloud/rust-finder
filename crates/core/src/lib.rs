@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{bail, Context as _, Result};
 
+pub mod ai;
 pub mod ops;
 pub mod search;
 
@@ -41,6 +42,13 @@ pub enum EntryKind {
 }
 
 impl FileEntry {
+    /// The modification date in the local time zone, if known.
+    pub fn modified_local_date(&self) -> Option<chrono::NaiveDate> {
+        use chrono::{DateTime, Local};
+        self.modified
+            .map(|t| DateTime::<Local>::from(t).naive_local().date())
+    }
+
     /// Finder-style size, e.g. `4 KB`, `1.2 MB`. Directories show `--`.
     pub fn human_size(&self) -> String {
         match self.kind {

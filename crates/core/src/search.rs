@@ -60,6 +60,33 @@ pub struct SearchHit {
     pub display_path: String,
 }
 
+/// Collect up to `max_entries` files and folders under `root` (same walk
+/// rules as [`search`]), sorted by path. Used as the local index the AI
+/// filter is applied to.
+pub fn collect_entries(root: &Path, max_entries: usize, include_hidden: bool) -> Vec<FileEntry> {
+    let mut entries: Vec<FileEntry> = Vec::new();
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker
+        .hidden(!include_hidden)
+        .git_ignore(true)
+        .max_depth(Some(48))
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !is_skipped_dir_name(&name)
+        });
+    for item in walker.build().flatten() {
+        if item.depth() == 0 {
+            continue;
+        }
+        entries.push(FileEntry::from_path(item.path()));
+        if entries.len() >= max_entries {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
 /// Fuzzy-search file names under `root`. An empty or whitespace-only query
 /// returns nothing. Results are ordered by match score, then by path.
 pub fn search(root: &Path, query: &str, opts: SearchOptions) -> Vec<SearchHit> {

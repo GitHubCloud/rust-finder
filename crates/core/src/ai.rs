@@ -1,0 +1,377 @@
+//! AI semantic search: a chat model turns a natural-language request into a
+//! structured filter, which is then applied to a local index of the folder.
+//!
+//! Nothing but the query and today's date leaves the machine — the file list
+//! is never sent. Any OpenAI-compatible chat endpoint works (OpenAI, DeepSeek,
+//! Moonshot, a local Ollama, …) by setting [`LlmConfig::base_url`].
+
+use std::path::Path;
+
+use chrono::{Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+
+use crate::{search::collect_entries, FileEntry};
+
+/// Settings for the chat endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub api_key: String,
+    /// OpenAI-compatible base URL, e.g. `https://api.deepseek.com/v1`.
+    pub base_url: String,
+    pub model: String,
+}
+
+pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
+
+impl LlmConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.api_key.trim().is_empty()
+    }
+
+    pub fn base_url_or_default(&self) -> &str {
+        if self.base_url.trim().is_empty() {
+            DEFAULT_BASE_URL
+        } else {
+            self.base_url.trim()
+        }
+    }
+
+    pub fn model_or_default(&self) -> &str {
+        if self.model.trim().is_empty() {
+            DEFAULT_MODEL
+        } else {
+            self.model.trim()
+        }
+    }
+}
+
+/// The structured filter a query is turned into.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiFilter {
+    /// Lower-case extensions without the dot. Empty = any kind.
+    pub kinds: Vec<String>,
+    /// Alternative substrings likely to appear in the file name.
+    pub keywords: Vec<String>,
+    /// Inclusive local-date range.
+    pub after: Option<NaiveDate>,
+    pub before: Option<NaiveDate>,
+    /// `small` (< 1 MB), `medium` (1–100 MB), `large` (> 100 MB).
+    pub size_hint: Option<String>,
+}
+
+/// Upper bound on how many entries of a folder are considered.
+pub const MAX_INDEX_ENTRIES: usize = 20_000;
+pub const MAX_AI_RESULTS: usize = 500;
+
+/// The system prompt sent with every request.
+pub fn system_prompt(today: NaiveDate) -> String {
+    format!(
+        "You convert a user's file-search request into a JSON filter for searching files on their Mac by name, type, size and modification date. \
+Today is {today}. \
+Reply with ONLY a JSON object, no markdown, matching exactly this shape: \
+{{\"kinds\":[...],\"keywords\":[...],\"after\":\"YYYY-MM-DD\"|null,\"before\":\"YYYY-MM-DD\"|null,\"size_hint\":\"small\"|\"medium\"|\"large\"|null}}. \
+Rules: kinds are lower-case extensions without a dot (e.g. [\"ppt\",\"pptx\",\"key\"]) and empty means any type; \
+keywords are short substrings (1–3 words each) likely to appear in file names, give several alternatives including both languages when the request is ambiguous; \
+resolve relative dates like \"yesterday\" or \"last week\" into the after/before range in local dates (before is inclusive); \
+if the request mentions size (\"那个很大的视频\") set size_hint. \
+Keep the filter broad rather than empty: when unsure, leave a field empty/null instead of guessing."
+    )
+}
+
+/// Extract a JSON object from a model reply that may be wrapped in prose or
+/// markdown fences.
+pub fn extract_json(reply: &str) -> Option<&str> {
+    let start = reply.find('{')?;
+    let end = reply.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    Some(&reply[start..=end])
+}
+
+/// Parse the model's reply into a filter; unknown fields are ignored and a
+/// reply without a JSON object is an error.
+pub fn parse_filter(reply: &str) -> anyhow::Result<AiFilter> {
+    let json = extract_json(reply).ok_or_else(|| anyhow::anyhow!("no JSON object in reply"))?;
+    let mut filter: AiFilter = serde_json::from_str(json)?;
+    filter.kinds = normalize_kinds(&filter.kinds);
+    filter.keywords.retain(|k| !k.trim().is_empty());
+    Ok(filter)
+}
+
+fn normalize_kinds(kinds: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = kinds
+        .iter()
+        .map(|k| k.trim().trim_start_matches('.').to_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Call the chat endpoint and return the filter for `query`.
+pub fn interpret(query: &str, cfg: &LlmConfig) -> anyhow::Result<AiFilter> {
+    let today = Local::now().date_naive();
+    let url = format!(
+        "{}/chat/completions",
+        cfg.base_url_or_default().trim_end_matches('/')
+    );
+    let body = serde_json::json!({
+        "model": cfg.model_or_default(),
+        "temperature": 0,
+        "messages": [
+            {"role": "system", "content": system_prompt(today)},
+            {"role": "user", "content": query}
+        ]
+    });
+    let mut resp = ureq::post(&url)
+        .header("Authorization", format!("Bearer {}", cfg.api_key.trim()))
+        .header("Content-Type", "application/json")
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .send_json(&body)
+        .map_err(|e| match e {
+            ureq::Error::StatusCode(code) => anyhow::anyhow!("HTTP {code} from {url}"),
+            other => anyhow::anyhow!("{other}"),
+        })?;
+    #[derive(Deserialize)]
+    struct Reply {
+        choices: Vec<ReplyChoice>,
+    }
+    #[derive(Deserialize)]
+    struct ReplyChoice {
+        message: ReplyMessage,
+    }
+    #[derive(Deserialize)]
+    struct ReplyMessage {
+        content: String,
+    }
+    let reply: Reply = resp.body_mut().read_json()?;
+    let content = reply
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message.content)
+        .ok_or_else(|| anyhow::anyhow!("empty reply from model"))?;
+    parse_filter(&content)
+}
+
+/// Build the local index for `root` to apply a filter to.
+pub fn build_index(root: &Path, include_hidden: bool) -> Vec<FileEntry> {
+    collect_entries(root, MAX_INDEX_ENTRIES, include_hidden)
+}
+
+/// Score every entry against the filter; only positive matches are kept,
+/// best first. `today` is passed in for deterministic tests.
+pub fn apply_filter(entries: &[FileEntry], filter: &AiFilter, today: NaiveDate) -> Vec<FileEntry> {
+    let mut scored: Vec<(i64, FileEntry)> = entries
+        .iter()
+        .filter_map(|e| {
+            let score = score_entry(e, filter, today);
+            (score > 0).then(|| (score, e.clone()))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.modified.cmp(&a.1.modified))
+            .then_with(|| a.1.path.cmp(&b.1.path))
+    });
+    scored.truncate(MAX_AI_RESULTS);
+    scored.into_iter().map(|(_, e)| e).collect()
+}
+
+fn score_entry(e: &FileEntry, filter: &AiFilter, today: NaiveDate) -> i64 {
+    let mut score = 0i64;
+    let name = e.name.to_lowercase();
+    let path_lower = e.path.to_string_lossy().to_lowercase();
+
+    let kind_matches = filter.kinds.is_empty() || filter.kinds.iter().any(|k| k == &e.extension);
+    if !kind_matches {
+        return 0;
+    }
+    if !filter.kinds.is_empty() && kind_matches {
+        score += 6;
+    }
+
+    let hits = filter
+        .keywords
+        .iter()
+        .filter(|k| {
+            let k = k.to_lowercase();
+            !k.is_empty() && (name.contains(&k) || path_lower.contains(&k))
+        })
+        .count() as i64;
+    score += hits * 10;
+    // Every keyword matching is a strong signal.
+    if !filter.keywords.is_empty() && hits as usize == filter.keywords.len() {
+        score += 10;
+    }
+
+    if let Some(modified) = e.modified_local_date() {
+        if let Some(after) = filter.after {
+            if modified < after {
+                return 0;
+            }
+            score += 4;
+        }
+        if let Some(before) = filter.before {
+            if modified > before {
+                return 0;
+            }
+            score += 4;
+        }
+        // Inside a time range, prefer the more recent end of it.
+        let age_days = (today - modified).num_days().max(0);
+        if (filter.after.is_some() || filter.before.is_some()) && age_days <= 7 {
+            score += 2;
+        }
+    } else if filter.after.is_some() || filter.before.is_some() {
+        return 0;
+    }
+
+    if let Some(hint) = filter.size_hint.as_deref() {
+        let fits = match hint {
+            "small" => e.size < 1_000_000,
+            "medium" => (1_000_000..100_000_000).contains(&e.size),
+            "large" => e.size >= 100_000_000,
+            _ => true,
+        };
+        if !fits {
+            return 0;
+        }
+        score += 3;
+    }
+
+    // A filter that says nothing matches everything weakly; let the caller
+    // decide by giving such entries the lowest positive score.
+    if filter.kinds.is_empty()
+        && filter.keywords.is_empty()
+        && filter.after.is_none()
+        && filter.before.is_none()
+        && filter.size_hint.is_none()
+    {
+        return 1;
+    }
+    if score == 0 {
+        return 0;
+    }
+    score
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EntryKind;
+    use std::time::{Duration, SystemTime};
+
+    fn entry(name: &str, ext: &str, modified_days_ago: i64, size: u64) -> FileEntry {
+        let modified = SystemTime::now() - Duration::from_secs(modified_days_ago as u64 * 86_400);
+        FileEntry {
+            name: name.into(),
+            path: Path::new("/Users/me/Documents").join(name),
+            kind: EntryKind::File,
+            size,
+            modified: Some(modified),
+            hidden: false,
+            extension: ext.into(),
+            mode: 0o644,
+        }
+    }
+
+    #[test]
+    fn parses_reply_with_fences_and_normalizes_kinds() {
+        let reply = "Sure!\n```json\n{\"kinds\":[\".PPT\",\"pptx\"],\"keywords\":[\"方案\",\"proposal\"],\"after\":\"2026-11-30\",\"before\":null,\"size_hint\":null,\"extra\":1}\n```";
+        let f = parse_filter(reply).unwrap();
+        assert_eq!(f.kinds, ["ppt", "pptx"]);
+        assert_eq!(f.keywords, ["方案", "proposal"]);
+        assert_eq!(f.after, NaiveDate::from_ymd_opt(2026, 11, 30));
+        assert!(parse_filter("no json here").is_err());
+    }
+
+    #[test]
+    fn yesterday_ppt_finds_recent_presentations_and_ranks_them() {
+        let today = Local::now().date_naive();
+        let entries = vec![
+            entry("Q3 复盘.pptx", "pptx", 1, 300_000),
+            entry("old-notes.pptx", "pptx", 40, 300_000),
+            entry("holiday.jpg", "jpg", 1, 2_000_000),
+            entry("yesterday.txt", "txt", 1, 10),
+        ];
+        let filter = AiFilter {
+            kinds: vec!["ppt".into(), "pptx".into()],
+            keywords: vec![],
+            after: Some(today - chrono::Duration::days(1)),
+            before: Some(today),
+            size_hint: None,
+        };
+        let hits = apply_filter(&entries, &filter, today);
+        // Only the presentation from yesterday; the 40-day-old one and the
+        // non-presentations are excluded.
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Q3 复盘.pptx");
+        assert!(!hits.iter().any(|e| e.name == "holiday.jpg"));
+    }
+
+    #[test]
+    fn keywords_match_case_insensitively_and_empty_filter_is_weak() {
+        let today = Local::now().date_naive();
+        let entries = vec![
+            entry("AI 搜索方案.md", "md", 2, 100),
+            entry("random.md", "md", 2, 100),
+            entry("photo.png", "png", 2, 100),
+        ];
+        let filter = AiFilter {
+            kinds: vec![],
+            keywords: vec!["搜索".into(), "SEARCH".into()],
+            after: None,
+            before: None,
+            size_hint: None,
+        };
+        let hits = apply_filter(&entries, &filter, today);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "AI 搜索方案.md");
+
+        let everything = apply_filter(&entries, &AiFilter::default(), today);
+        assert_eq!(everything.len(), 3);
+    }
+
+    #[test]
+    fn size_hint_filters() {
+        let today = Local::now().date_naive();
+        let entries = vec![
+            entry("big.mov", "mov", 1, 500_000_000),
+            entry("small.mov", "mov", 1, 5_000_000),
+        ];
+        let filter = AiFilter {
+            kinds: vec!["mov".into()],
+            keywords: vec![],
+            after: None,
+            before: None,
+            size_hint: Some("large".into()),
+        };
+        let hits = apply_filter(&entries, &filter, today);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "big.mov");
+    }
+
+    #[test]
+    fn config_defaults() {
+        let cfg = LlmConfig::default();
+        assert!(!cfg.is_configured());
+        assert_eq!(cfg.base_url_or_default(), DEFAULT_BASE_URL);
+        assert_eq!(cfg.model_or_default(), DEFAULT_MODEL);
+        let cfg = LlmConfig {
+            api_key: " k ".into(),
+            base_url: "https://api.deepseek.com/v1/".into(),
+            model: " ".into(),
+        };
+        assert!(cfg.is_configured());
+        assert_eq!(cfg.base_url_or_default(), "https://api.deepseek.com/v1/");
+        assert_eq!(cfg.model_or_default(), DEFAULT_MODEL);
+    }
+}
