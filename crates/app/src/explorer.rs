@@ -1781,6 +1781,7 @@ impl Explorer {
 
     /// Render the Miller columns: ancestors, then the active column.
     fn render_columns(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let hover_ok = !self.overlay_open();
         // Keep the root sensible when we navigated outside it.
         if !self.current_dir.starts_with(&self.column_root) {
             self.column_root = self.current_dir.clone();
@@ -1884,7 +1885,7 @@ impl Explorer {
                                     } else {
                                         theme.background
                                     })
-                                    .when(!on_path, |el| {
+                                    .when(!on_path && hover_ok, |el| {
                                         el.hover(move |s: StyleRefinement| s.bg(theme.hover))
                                     })
                                     .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
@@ -2047,7 +2048,7 @@ impl Explorer {
                 .when(is_cursor, |el| {
                     el.border_1().border_color(theme.cursor_ring)
                 })
-                .when(!is_selected, |el| {
+                .when(!is_selected && hover_ok, |el| {
                     el.hover(move |s: StyleRefinement| s.bg(theme.hover))
                 })
                 .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
@@ -2155,6 +2156,13 @@ impl Explorer {
             self.navigate(parent, cx);
             self.pending_select = vec![path];
         }
+    }
+
+    /// True while a modal layer (dialog, shortcuts panel, menu) covers the
+    /// window. GPUI hover ignores occlusion, so hover styles are switched off
+    /// underneath to avoid rows lighting up behind a dialog.
+    fn overlay_open(&self) -> bool {
+        self.show_llm_dialog || self.show_shortcuts || self.menu.is_some()
     }
 
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
@@ -2449,6 +2457,7 @@ impl Render for Explorer {
 
 impl Explorer {
     fn render_toolbar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_ok = !self.overlay_open();
         let this = cx.entity();
 
         let nav_button = |id: &'static str,
@@ -2466,7 +2475,9 @@ impl Explorer {
                 .text_color(if enabled { t.text } else { t.disabled })
                 .when(enabled, |el| {
                     el.cursor_pointer()
-                        .hover(move |s: StyleRefinement| s.bg(t.hover))
+                        .when(hover_ok, |el| {
+                            el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                        })
                         .on_click(move |_e, _w, cx| this.update(cx, go))
                 })
                 .child(glyph)
@@ -2519,7 +2530,9 @@ impl Explorer {
                         .rounded_md()
                         .text_color(if i == last { t.text } else { t.secondary_text })
                         .cursor_pointer()
-                        .hover(move |s: StyleRefinement| s.bg(t.hover))
+                        .when(hover_ok, |el| {
+                            el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                        })
                         .on_click(move |_e, _w, cx| {
                             this.update(cx, |this, cx| this.navigate(path.clone(), cx));
                         })
@@ -2565,7 +2578,9 @@ impl Explorer {
                                 .text_xs()
                                 .cursor_pointer()
                                 .text_color(t.secondary_text)
-                                .hover(move |s: StyleRefinement| s.bg(t.hover))
+                                .when(hover_ok, |el| {
+                                    el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                                })
                                 .on_click(cx.listener(|this, _e, _w, cx| {
                                     this.search_input.update(cx, |input, cx| input.clear(cx));
                                 }))
@@ -2577,6 +2592,7 @@ impl Explorer {
 
     /// List / Grid switch, like Finder's view buttons.
     fn render_view_toggle(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_ok = !self.overlay_open();
         let this = cx.entity();
         let button =
             |id: &'static str, glyph: &'static str, mode: ViewMode, tooltip: &'static str| {
@@ -2602,7 +2618,9 @@ impl Explorer {
                     })
                     .bg(if active { t.accent } else { t.sidebar })
                     .cursor_pointer()
-                    .hover(move |s: StyleRefinement| s.bg(t.hover))
+                    .when(hover_ok, |el| {
+                        el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                    })
                     .on_click(move |_e, _w, cx| {
                         this.update(cx, |this, cx| this.set_view_mode(mode, cx))
                     })
@@ -2640,6 +2658,7 @@ impl Explorer {
     /// ✨ in the search box: on/off when a key is configured, disabled grey
     /// otherwise (clicking then explains what to do).
     fn render_ai_toggle(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_ok = !self.overlay_open();
         let this = cx.entity();
         let configured = self.config.llm.is_configured();
         let active = configured && self.config.ai_search_enabled();
@@ -2678,7 +2697,9 @@ impl Explorer {
             })
             .when(configured, |el| {
                 el.cursor_pointer()
-                    .hover(move |s: StyleRefinement| s.bg(t.hover))
+                    .when(hover_ok, |el| {
+                        el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                    })
                     .on_click(move |_e, window, cx| {
                         this.update(cx, |this, cx| this.toggle_ai_search(window, cx));
                     })
@@ -2843,6 +2864,7 @@ impl Explorer {
     }
 
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_ok = !self.overlay_open();
         let this = cx.entity();
         let make_item = |id: SharedString, label: String, path: PathBuf, is_current: bool| {
             let this = this.clone();
@@ -2860,7 +2882,9 @@ impl Explorer {
                     t.sidebar
                 })
                 .cursor_pointer()
-                .hover(move |s: StyleRefinement| s.bg(t.hover))
+                .when(hover_ok, |el| {
+                    el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                })
                 .on_click(move |_e, _w, cx| {
                     this.update(cx, |this, cx| this.navigate(path.clone(), cx));
                 })
@@ -2919,6 +2943,7 @@ impl Explorer {
     }
 
     fn render_content(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let hover_ok = !self.overlay_open();
         let this = cx.entity();
         // Grid geometry depends on the available width and the zoom level.
         let grid_cell = self.grid_cell;
@@ -3056,7 +3081,7 @@ impl Explorer {
                                         .when(is_cursor, |el| {
                                             el.border_1().border_color(theme.cursor_ring)
                                         })
-                                        .when(!is_selected, |el| {
+                                        .when(!is_selected && hover_ok, |el| {
                                             el.hover(move |s: StyleRefinement| s.bg(theme.hover))
                                         })
                                         .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
@@ -3207,7 +3232,7 @@ impl Explorer {
                 .when(is_cursor, |el| {
                     el.border_1().border_color(theme.cursor_ring)
                 })
-                .when(!is_selected, |el| {
+                .when(!is_selected && hover_ok, |el| {
                     el.hover(move |s: StyleRefinement| s.bg(theme.hover))
                 })
                 // Keep clicks on rows away from the empty-area handlers,
@@ -3288,6 +3313,7 @@ impl Explorer {
     }
 
     fn render_table_header(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_ok = !self.overlay_open();
         let this = cx.entity();
         let (key, order) = self.sort;
         let arrow = match order {
@@ -3313,7 +3339,9 @@ impl Explorer {
                 .when(right, |el| el.justify_end())
                 .cursor_pointer()
                 .text_color(if active { t.text } else { t.secondary_text })
-                .hover(move |s: StyleRefinement| s.bg(t.hover))
+                .when(hover_ok, |el| {
+                    el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                })
                 .on_click(move |_e, _w, cx| this.update(cx, |this, cx| this.set_sort(col_key, cx)))
                 .child(label)
                 .when(active, |el| el.child(arrow))
