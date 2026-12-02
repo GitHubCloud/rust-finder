@@ -35,11 +35,14 @@ pub enum IconKey {
 impl IconKey {
     pub fn for_entry(entry: &FileEntry) -> Self {
         if entry.kind == EntryKind::Directory {
-            // `.app` bundles have per-app icons; other folders share one.
-            if entry.extension == "app" {
-                return IconKey::Path(entry.path.clone());
+            // Plain folders share one icon. Directories *with* an extension
+            // (`.app`, `.photoslibrary`, `.bundle`, `.xcodeproj`, …) are
+            // packages with their own icon, so key them by path — otherwise
+            // the first such folder's icon would be cached for every folder.
+            if entry.extension.is_empty() {
+                return IconKey::Folder;
             }
-            return IconKey::Folder;
+            return IconKey::Path(entry.path.clone());
         }
         if entry.extension.is_empty() {
             IconKey::Extension(String::new())
@@ -100,5 +103,47 @@ impl IconCache {
             cx.update(|cx| cx.refresh_windows());
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            path: PathBuf::from("/x").join(name),
+            kind: if name.contains(".txt") {
+                EntryKind::File
+            } else {
+                EntryKind::Directory
+            },
+            size: 0,
+            modified: None,
+            hidden: false,
+            extension: std::path::Path::new(name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default(),
+            mode: 0o755,
+        }
+    }
+
+    #[test]
+    fn plain_folders_share_an_icon_packages_do_not() {
+        assert_eq!(IconKey::for_entry(&dir("Documents")), IconKey::Folder);
+        assert!(matches!(
+            IconKey::for_entry(&dir("Photos Library.photoslibrary")),
+            IconKey::Path(_)
+        ));
+        assert!(matches!(
+            IconKey::for_entry(&dir("Safari.app")),
+            IconKey::Path(_)
+        ));
+        assert_eq!(
+            IconKey::for_entry(&dir("notes.txt")),
+            IconKey::Extension("txt".into())
+        );
     }
 }
