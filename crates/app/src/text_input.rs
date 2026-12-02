@@ -59,6 +59,8 @@ pub struct TextInput {
     selection_bg: Hsla,
     /// Greyed-out hint shown while the field is empty.
     placeholder: SharedString,
+    /// Drag-selection in progress: the fixed end of the range.
+    drag_anchor: Option<usize>,
 }
 
 impl TextInput {
@@ -80,6 +82,7 @@ impl TextInput {
             last_shift_x: px(0.),
             selection_bg: gpui::rgb(0x0a84ff).into(),
             placeholder: "".into(),
+            drag_anchor: None,
         }
     }
 
@@ -152,6 +155,76 @@ impl TextInput {
         }
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    /// The word around `offset` (used by double-click selection).
+    fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let mut fallback = 0..self.content.len();
+        for (start, word) in self.content.split_word_bound_indices() {
+            let end = start + word.len();
+            if start <= offset && offset <= end {
+                if word.chars().all(char::is_whitespace) {
+                    // Double-clicking a gap selects the gap itself.
+                    return start..end;
+                }
+                return start..end;
+            }
+            if start > offset {
+                break;
+            }
+            fallback = start..end;
+        }
+        fallback
+    }
+
+    fn set_selection(
+        &mut self,
+        start: usize,
+        end: usize,
+        reversed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        self.selected_range = lo..hi;
+        self.selection_reversed = reversed;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Mouse-down: place the cursor and start a drag selection.
+    fn begin_drag_selection(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        let index = self.index_for_mouse_position(position, self.last_line_height);
+        self.drag_anchor = Some(index);
+        self.move_to(index, window, cx);
+    }
+
+    /// Mouse-move while the button is down: extend the selection.
+    fn extend_drag_selection(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        let index = self.index_for_mouse_position(position, self.last_line_height);
+        self.set_selection(anchor, index, index < anchor, window, cx);
+    }
+
+    fn end_drag_selection(&mut self) {
+        self.drag_anchor = None;
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -860,11 +933,41 @@ impl Render for TextInput {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    let line_height = this.last_line_height;
-                    let index = this.index_for_mouse_position(event.position, line_height);
-                    this.move_to(index, window, cx);
+                    this.begin_drag_selection(event.position, window, cx);
                 }),
+            )
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                let gpui::ClickEvent::Mouse(mouse) = event else {
+                    return;
+                };
+                match mouse.up.click_count {
+                    // Double-click selects a word, triple-click everything.
+                    2 => {
+                        let index =
+                            this.index_for_mouse_position(mouse.up.position, this.last_line_height);
+                        let range = this.word_range_at(index);
+                        this.set_selection(range.start, range.end, false, window, cx);
+                        this.drag_anchor = None;
+                    }
+                    count if count >= 3 => {
+                        this.select_all(window, cx);
+                        this.drag_anchor = None;
+                    }
+                    _ => {}
+                }
+            }))
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                    this.extend_drag_selection(event.position, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _e, _w, _cx| this.end_drag_selection()),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _e, _w, _cx| this.end_drag_selection()),
             )
             .on_mouse_down(
                 gpui::MouseButton::Right,
