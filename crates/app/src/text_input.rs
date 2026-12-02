@@ -29,6 +29,8 @@ pub enum TextInputEvent {
     Blur,
     /// The text changed (typing, paste, cut, clear).
     Changed(String),
+    /// The field was right-clicked at this window position.
+    ContextMenu(gpui::Point<Pixels>),
 }
 
 pub struct TextInput {
@@ -282,6 +284,14 @@ impl TextInput {
         cx.stop_propagation();
     }
 
+    /// Select the whole text.
+    pub fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     /// Delete an explicit byte range (used by word/line deletions), placing
     /// the cursor at the start of the removed range.
     fn delete_range(
@@ -320,7 +330,8 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn copy(&self, cx: &mut Context<Self>) {
+    /// Copy the selection to the clipboard.
+    pub fn copy(&self, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -328,7 +339,8 @@ impl TextInput {
         }
     }
 
-    fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Copy the selection and remove it.
+    pub fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -337,7 +349,8 @@ impl TextInput {
         }
     }
 
-    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Paste the clipboard at the cursor (newlines become spaces).
+    pub fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let single_line = text.replace(['\n', '\r'], " ");
             self.replace_text_in_range(None, &single_line, window, cx);
@@ -821,6 +834,15 @@ impl Render for TextInput {
                     let line_height = this.last_line_height;
                     let index = this.index_for_mouse_position(event.position, line_height);
                     this.move_to(index, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|_this, event: &gpui::MouseDownEvent, _w, cx| {
+                    // A text field owns its right click: the owner shows the
+                    // cut/copy/paste menu instead of the file menu.
+                    cx.stop_propagation();
+                    cx.emit(TextInputEvent::ContextMenu(event.position));
                 }),
             )
             .size_full()

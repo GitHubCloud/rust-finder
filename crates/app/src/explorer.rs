@@ -13,10 +13,10 @@ use explorer_core::{
 };
 use gpui::{
     div, ease_in_out, list, point, prelude::*, px, uniform_list, Animation, AnimationExt,
-    AnyElement, ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
-    Stateful, StyleRefinement, Subscription, Task, TouchPhase, Window,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload,
+    ExternalPaths, FileDragPaths, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, Stateful, StyleRefinement, Subscription, Task, TouchPhase, Window,
 };
 
 use crate::menus::*;
@@ -164,7 +164,7 @@ struct RenameSession {
     _subscription: Subscription,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuAction {
     Open,
     Rename,
@@ -175,6 +175,11 @@ enum MenuAction {
     Trash,
     NewFolder,
     SelectAll,
+    /// Edit operations aimed at a specific text field (right-click menu).
+    TextCut(Entity<TextInput>),
+    TextCopy(Entity<TextInput>),
+    TextPaste(Entity<TextInput>),
+    TextSelectAll(Entity<TextInput>),
 }
 
 #[derive(Debug, Clone)]
@@ -325,28 +330,40 @@ impl Explorer {
             cx.subscribe_in(
                 &llm_key,
                 window,
-                |this, input, e: &TextInputEvent, _w, cx| {
-                    if matches!(e, TextInputEvent::Changed(_)) {
+                |this, input, e: &TextInputEvent, window, cx| match e {
+                    TextInputEvent::Changed(_) => {
                         this.llm_draft.api_key = input.read(cx).text().to_string();
                     }
+                    TextInputEvent::ContextMenu(pos) => {
+                        this.open_text_input_menu(input.clone(), *pos, window, cx)
+                    }
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
                 &llm_base,
                 window,
-                |this, input, e: &TextInputEvent, _w, cx| {
-                    if matches!(e, TextInputEvent::Changed(_)) {
+                |this, input, e: &TextInputEvent, window, cx| match e {
+                    TextInputEvent::Changed(_) => {
                         this.llm_draft.base_url = input.read(cx).text().to_string();
                     }
+                    TextInputEvent::ContextMenu(pos) => {
+                        this.open_text_input_menu(input.clone(), *pos, window, cx)
+                    }
+                    _ => {}
                 },
             ),
             cx.subscribe_in(
                 &llm_model,
                 window,
-                |this, input, e: &TextInputEvent, _w, cx| {
-                    if matches!(e, TextInputEvent::Changed(_)) {
+                |this, input, e: &TextInputEvent, window, cx| match e {
+                    TextInputEvent::Changed(_) => {
                         this.llm_draft.model = input.read(cx).text().to_string();
                     }
+                    TextInputEvent::ContextMenu(pos) => {
+                        this.open_text_input_menu(input.clone(), *pos, window, cx)
+                    }
+                    _ => {}
                 },
             ),
         ];
@@ -390,6 +407,9 @@ impl Explorer {
                     this.focus_handle.focus(window, cx);
                 }
                 TextInputEvent::Blur => {}
+                TextInputEvent::ContextMenu(pos) => {
+                    this.open_text_input_menu(input.clone(), *pos, window, cx)
+                }
             },
         );
 
@@ -1069,7 +1089,10 @@ impl Explorer {
         let subscription = cx.subscribe_in(
             &input,
             window,
-            |this, _input, event: &TextInputEvent, window, cx| match event {
+            |this, input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::ContextMenu(pos) => {
+                    this.open_text_input_menu(input.clone(), *pos, window, cx)
+                }
                 TextInputEvent::Commit(text) => this.commit_rename(text.clone(), window, cx),
                 TextInputEvent::Cancel => this.cancel_rename(window, cx),
                 TextInputEvent::Changed(_) => {}
@@ -1197,6 +1220,65 @@ impl Explorer {
     }
 
     // ---- context menu -----------------------------------------------------
+
+    /// The text field that currently has keyboard focus, if any.
+    fn focused_text_input(&self, window: &Window, cx: &App) -> Option<Entity<TextInput>> {
+        let candidates: Vec<Entity<TextInput>> = self
+            .rename
+            .as_ref()
+            .map(|r| r.input.clone())
+            .into_iter()
+            .chain([
+                self.search_input.clone(),
+                self.llm_key.clone(),
+                self.llm_base.clone(),
+                self.llm_model.clone(),
+            ])
+            .collect();
+        candidates
+            .into_iter()
+            .find(|input| input.read(cx).focus_handle.is_focused(window))
+    }
+
+    /// Right-click menu for a text field: cut / copy / paste / select all,
+    /// aimed at that field.
+    fn open_text_input_menu(
+        &mut self,
+        input: Entity<TextInput>,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item = |action, label: String| MenuItem {
+            action,
+            label,
+            enabled: true,
+            separator: false,
+        };
+        self.menu = Some(ContextMenu {
+            anchor,
+            items: vec![
+                item(
+                    MenuAction::TextCut(input.clone()),
+                    tr!("Cut", "剪切").to_string(),
+                ),
+                item(
+                    MenuAction::TextCopy(input.clone()),
+                    tr!("Copy", "拷贝").to_string(),
+                ),
+                item(
+                    MenuAction::TextPaste(input.clone()),
+                    tr!("Paste", "粘贴").to_string(),
+                ),
+                item(
+                    MenuAction::TextSelectAll(input),
+                    tr!("Select All", "全选").to_string(),
+                ),
+            ],
+        });
+        let _ = window;
+        cx.notify();
+    }
 
     fn open_menu(
         &mut self,
@@ -1339,6 +1421,10 @@ impl Explorer {
             MenuAction::Trash => self.trash_selected(cx),
             MenuAction::NewFolder => self.new_folder(cx),
             MenuAction::SelectAll => self.select_all(cx),
+            MenuAction::TextCut(input) => input.update(cx, |i, cx| i.cut(window, cx)),
+            MenuAction::TextCopy(input) => input.update(cx, |i, cx| i.copy(cx)),
+            MenuAction::TextPaste(input) => input.update(cx, |i, cx| i.paste(window, cx)),
+            MenuAction::TextSelectAll(input) => input.update(cx, |i, cx| i.select_all(window, cx)),
         }
     }
 
@@ -1394,10 +1480,25 @@ impl Explorer {
                 }
             }
             "MoveToTrash" => self.trash_selected(cx),
-            "Cut" => self.cut_selected(cx),
-            "Copy" => self.copy_selected(cx),
-            "Paste" => self.paste(cx),
-            "SelectAll" => self.select_all(cx),
+            "Cut" | "Copy" | "Paste" | "SelectAll" => {
+                // ⌘X/⌘C/⌘V/⌘A arrive here from the menu bar. A focused text
+                // field gets them; otherwise they act on the file selection.
+                if let Some(input) = self.focused_text_input(window, cx) {
+                    input.update(cx, |i, cx| match name {
+                        "Cut" => i.cut(window, cx),
+                        "Copy" => i.copy(cx),
+                        "Paste" => i.paste(window, cx),
+                        _ => i.select_all(window, cx),
+                    });
+                } else {
+                    match name {
+                        "Cut" => self.cut_selected(cx),
+                        "Copy" => self.copy_selected(cx),
+                        "Paste" => self.paste(cx),
+                        _ => self.select_all(cx),
+                    }
+                }
+            }
             "ToggleHidden" => self.toggle_hidden(cx),
             "ListView" => self.set_view_mode(ViewMode::List, cx),
             "IconView" => self.set_view_mode(ViewMode::Grid, cx),
@@ -3646,7 +3747,7 @@ impl Explorer {
             .enumerate()
             .map(|(i, item)| {
                 let this = this.clone();
-                let action = item.action;
+                let action = item.action.clone();
                 div()
                     .when(item.separator, |el| {
                         el.border_t_1()
@@ -3670,7 +3771,7 @@ impl Explorer {
                                     })
                                     .on_click(move |_e, window, cx| {
                                         this.update(cx, |this, cx| {
-                                            this.run_menu_action(action, window, cx)
+                                            this.run_menu_action(action.clone(), window, cx)
                                         });
                                     })
                             })
