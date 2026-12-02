@@ -52,6 +52,9 @@ pub struct TextInput {
     wrap_width: Option<Pixels>,
     /// Line height used for the last layout (mouse hit-testing needs it).
     last_line_height: Pixels,
+    /// Horizontal scroll applied to a single-line field so the cursor stays
+    /// visible; hit-testing must subtract it too.
+    last_shift_x: Pixels,
     /// Background colour for the selection highlight.
     selection_bg: Hsla,
     /// Greyed-out hint shown while the field is empty.
@@ -74,6 +77,7 @@ impl TextInput {
             last_bounds: None,
             wrap_width: None,
             last_line_height: px(0.),
+            last_shift_x: px(0.),
             selection_bg: gpui::rgb(0x0a84ff).into(),
             placeholder: "".into(),
         }
@@ -377,7 +381,7 @@ impl TextInput {
         let Some(lines) = self.last_lines.as_ref() else {
             return 0;
         };
-        let local = position - bounds.origin;
+        let local = position - bounds.origin - point(self.last_shift_x, px(0.));
         let mut y_offset = px(0.);
         for line in lines {
             let h = line.size(line_height).height;
@@ -759,47 +763,73 @@ impl Element for TextField {
         let Some(state) = prepaint.take() else { return };
         let TextFieldState { lines } = state;
         let line_height = window.line_height();
-        let (cursor, marked) = {
+        let (cursor, marked, wrapped) = {
             let input = self.input.read(cx);
-            (input.cursor_offset(), input.marked_range.is_some())
+            (
+                input.cursor_offset(),
+                input.marked_range.is_some(),
+                input.wrap_width.is_some(),
+            )
         };
 
-        // Selection highlight first (under the glyphs), then the text, per
-        // wrapped line.
-        let mut origin_y = px(0.);
-        for line in &lines {
-            let h = line.size(line_height).height;
-            let origin = point(bounds.left(), bounds.top() + origin_y);
-            line.paint_background(origin, line_height, gpui::TextAlign::Left, None, window, cx)
-                .ok();
-            line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx)
-                .ok();
-            origin_y += h;
-        }
+        // Single-line fields scroll horizontally so the cursor stays visible
+        // instead of running off the edge; everything is clipped to the box.
+        let shift_x = if wrapped {
+            px(0.)
+        } else {
+            let cursor_x = lines
+                .first()
+                .and_then(|l| l.position_for_index(cursor, line_height))
+                .map(|p| p.x)
+                .unwrap_or_default();
+            let limit = (bounds.size.width - px(6.0)).max(px(0.));
+            if cursor_x > limit {
+                limit - cursor_x
+            } else {
+                px(0.)
+            }
+        };
 
-        // Cursor (only while focused, and not during IME composition).
-        if focus_handle.is_focused(window) && !marked {
+        let mask = gpui::ContentMask { bounds };
+        window.with_content_mask(Some(mask), |window| {
+            // Selection highlight first (under the glyphs), then the text,
+            // per wrapped line.
             let mut origin_y = px(0.);
             for line in &lines {
                 let h = line.size(line_height).height;
-                if let Some(p) = line.position_for_index(cursor, line_height) {
-                    let top = bounds.top() + origin_y + p.y;
-                    window.paint_quad(gpui::fill(
-                        Bounds::from_corners(
-                            point(bounds.left() + p.x, top),
-                            point(bounds.left() + p.x + px(1.5), top + line_height),
-                        ),
-                        self.theme.text,
-                    ));
-                    break;
-                }
+                let origin = point(bounds.left() + shift_x, bounds.top() + origin_y);
+                line.paint_background(origin, line_height, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
+                line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx)
+                    .ok();
                 origin_y += h;
             }
-        }
+
+            // Cursor (only while focused, and not during IME composition).
+            if focus_handle.is_focused(window) && !marked {
+                let mut origin_y = px(0.);
+                for line in &lines {
+                    let h = line.size(line_height).height;
+                    if let Some(p) = line.position_for_index(cursor, line_height) {
+                        let top = bounds.top() + origin_y + p.y;
+                        window.paint_quad(gpui::fill(
+                            Bounds::from_corners(
+                                point(bounds.left() + shift_x + p.x, top),
+                                point(bounds.left() + shift_x + p.x + px(1.5), top + line_height),
+                            ),
+                            self.theme.text,
+                        ));
+                        break;
+                    }
+                    origin_y += h;
+                }
+            }
+        });
 
         self.input.update(cx, |input, _| {
             input.last_lines = Some(lines);
             input.last_bounds = Some(bounds);
+            input.last_shift_x = shift_x;
         });
     }
 }

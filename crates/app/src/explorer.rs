@@ -2570,13 +2570,14 @@ impl Render for Explorer {
                     .child(self.render_inspector(&theme, cx)),
             )
             .child(self.render_status_bar(&theme))
-            .children(menu_layer)
             .when(self.show_shortcuts, |el| {
                 el.child(self.render_shortcuts(&theme, window, cx))
             })
             .when(self.show_llm_dialog, |el| {
                 el.child(self.render_llm_dialog(&theme, window, cx))
             })
+            // Menus go last so they sit above dialogs and panels.
+            .children(menu_layer)
     }
 }
 
