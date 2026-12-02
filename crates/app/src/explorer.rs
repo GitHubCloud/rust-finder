@@ -2836,15 +2836,15 @@ impl Explorer {
                     .with_animation(
                         ElementId::NamedInteger("search-box-width".into(), search_expanded as u64),
                         Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
-                        // Only the expanding direction animates: when not
-                        // focused the box stays at its resting width instead
-                        // of playing the first-mount animation up to 320.
+                        // Both directions animate: 240 → 320 on focus and
+                        // 320 → 240 when focus leaves.
                         move |el, delta| {
-                            el.w(px(if search_expanded {
+                            let width = if search_expanded {
                                 240.0 + 80.0 * delta
                             } else {
-                                240.0
-                            }))
+                                320.0 - 80.0 * delta
+                            };
+                            el.w(px(width))
                         },
                     ),
             )
