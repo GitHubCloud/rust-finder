@@ -228,9 +228,39 @@ pub fn resolve_scope(base: &Path, folders: &[String]) -> Option<(PathBuf, Vec<Pa
     None
 }
 
+/// Cap for a single scoped folder (a project is usually small).
+pub const MAX_SCOPED_ENTRIES: usize = 50_000;
+
 /// Build the local index for `root` to apply a filter to.
 pub fn build_index(root: &Path, include_hidden: bool) -> Vec<FileEntry> {
     collect_entries(root, MAX_INDEX_ENTRIES, include_hidden)
+}
+
+/// Build an index over one or more roots (the named folders when a filter
+/// scoped itself). Searching the folders themselves rather than their parent
+/// is what makes a request like "chatbot-service 中的 json" work: the parent
+/// may hold hundreds of thousands of entries and hit the cap long before the
+/// folder of interest is reached.
+///
+/// Returns the entries and whether any root hit its cap (index incomplete).
+pub fn build_index_roots(
+    roots: &[PathBuf],
+    include_hidden: bool,
+    per_root_cap: usize,
+) -> (Vec<FileEntry>, bool) {
+    let mut all = Vec::new();
+    let mut truncated = false;
+    for root in roots {
+        let (mut entries, was_truncated) =
+            crate::search::collect_entries_with_cap(root, per_root_cap, include_hidden);
+        truncated |= was_truncated;
+        all.append(&mut entries);
+        if all.len() >= per_root_cap * roots.len().max(1) {
+            break;
+        }
+    }
+    all.sort_by(|a, b| a.path.cmp(&b.path));
+    (all, truncated)
 }
 
 /// Score every entry against the filter; only positive matches are kept,
@@ -483,6 +513,51 @@ mod tests {
             scoped[0].path,
             Path::new("/Users/me/work/chatbot-service/README.md")
         );
+    }
+
+    #[test]
+    fn scoped_index_is_built_from_the_named_folder() {
+        let base = std::env::temp_dir().join(format!("explorer-ai-index-{}", std::process::id()));
+        let project = base.join("chatbot-service");
+        std::fs::create_dir_all(project.join("test")).unwrap();
+        std::fs::write(project.join("package.json"), b"{}").unwrap();
+        std::fs::write(project.join("test/jest.json"), b"{}").unwrap();
+        // A sibling full of noise that would eat an unscoped cap.
+        std::fs::create_dir_all(base.join("noise")).unwrap();
+        for i in 0..50 {
+            std::fs::write(base.join("noise").join(format!("f{i}.txt")), b"").unwrap();
+        }
+
+        // Indexing the parent with a tiny cap never reaches the project.
+        let (parent_index, truncated) = {
+            let (entries, t) = crate::search::collect_entries_with_cap(&base, 5, false);
+            (entries, t)
+        };
+        assert!(truncated, "parent index should report truncation");
+        let filter = AiFilter {
+            kinds: vec!["json".into()],
+            folders: vec!["chatbot-service".into()],
+            ..Default::default()
+        };
+        let today = Local::now().date_naive();
+        let parent_hits = apply_filter_in(
+            &parent_index,
+            &filter,
+            today,
+            std::slice::from_ref(&project),
+        );
+        assert!(
+            parent_hits.is_empty(),
+            "the truncated parent index cannot see the project"
+        );
+
+        // Indexing the project itself finds both files.
+        let (index, truncated) =
+            build_index_roots(std::slice::from_ref(&project), false, MAX_SCOPED_ENTRIES);
+        assert!(!truncated);
+        let hits = apply_filter_in(&index, &filter, today, &[project]);
+        assert_eq!(hits.len(), 2);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

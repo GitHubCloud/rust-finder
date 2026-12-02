@@ -64,7 +64,18 @@ pub struct SearchHit {
 /// rules as [`search`]), sorted by path. Used as the local index the AI
 /// filter is applied to.
 pub fn collect_entries(root: &Path, max_entries: usize, include_hidden: bool) -> Vec<FileEntry> {
+    collect_entries_with_cap(root, max_entries, include_hidden).0
+}
+
+/// Like [`collect_entries`], but also reports whether the cap was reached
+/// (i.e. the index is incomplete).
+pub fn collect_entries_with_cap(
+    root: &Path,
+    max_entries: usize,
+    include_hidden: bool,
+) -> (Vec<FileEntry>, bool) {
     let mut entries: Vec<FileEntry> = Vec::new();
+    let mut truncated = false;
     let mut walker = ignore::WalkBuilder::new(root);
     walker
         .hidden(!include_hidden)
@@ -80,11 +91,12 @@ pub fn collect_entries(root: &Path, max_entries: usize, include_hidden: bool) ->
         }
         entries.push(FileEntry::from_path(item.path()));
         if entries.len() >= max_entries {
+            truncated = true;
             break;
         }
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    entries
+    (entries, truncated)
 }
 
 /// Fuzzy-search file names under `root`. An empty or whitespace-only query

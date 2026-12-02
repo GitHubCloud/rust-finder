@@ -638,10 +638,25 @@ impl Explorer {
                 })
                 .await
             };
+            // Index the matched folders themselves; indexing their parent
+            // (e.g. ~/Documents with ~900k entries) would hit the cap before
+            // reaching the folder the user named.
+            let index_roots = if scope.is_empty() {
+                vec![index_root.clone()]
+            } else {
+                scope.clone()
+            };
+            let per_root_cap = if scope.is_empty() {
+                ai::MAX_INDEX_ENTRIES
+            } else {
+                ai::MAX_SCOPED_ENTRIES
+            };
             let started = std::time::Instant::now();
-            let index_root_bg = index_root.clone();
-            let index = cx
-                .background_spawn(async move { ai::build_index(&index_root_bg, show_hidden) })
+            let index_roots_bg = index_roots.clone();
+            let (index, truncated) = cx
+                .background_spawn(async move {
+                    ai::build_index_roots(&index_roots_bg, show_hidden, per_root_cap)
+                })
                 .await;
             let index_ms = started.elapsed().as_millis();
             this.update(cx, |this, cx| {
@@ -657,7 +672,20 @@ impl Explorer {
                     Err(err) => this.log(format!("AI filter failed (llm {llm_ms} ms): {err}"), cx),
                 }
                 this.log(
-                    format!("AI index: {} entries in {index_ms} ms", index.len()),
+                    format!(
+                        "AI index [{}]: {} entries in {index_ms} ms{}",
+                        index_roots
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        index.len(),
+                        if truncated {
+                            " (truncated - narrow the query or scope)"
+                        } else {
+                            ""
+                        }
+                    ),
                     cx,
                 );
                 if generation != this.search_generation || !this.is_searching() {
