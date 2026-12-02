@@ -52,6 +52,8 @@ pub struct TextInput {
     last_line_height: Pixels,
     /// Background colour for the selection highlight.
     selection_bg: Hsla,
+    /// Greyed-out hint shown while the field is empty.
+    placeholder: SharedString,
 }
 
 impl TextInput {
@@ -71,11 +73,25 @@ impl TextInput {
             wrap_width: None,
             last_line_height: px(0.),
             selection_bg: gpui::rgb(0x0a84ff).into(),
+            placeholder: "".into(),
         }
     }
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// Set the hint shown while the field is empty.
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder: SharedString = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
+        }
     }
 
     /// Replace the whole text with the cursor at the end (used to fill a
@@ -796,6 +812,7 @@ impl Render for TextInput {
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(gpui::CursorStyle::IBeam)
+            .relative()
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -809,6 +826,23 @@ impl Render for TextInput {
             .size_full()
             .flex()
             .items_center()
+            .when(
+                self.content.is_empty() && !self.placeholder.is_empty(),
+                |el| {
+                    let color = theme.secondary_text;
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .text_color(color)
+                            .child(self.placeholder.clone()),
+                    )
+                },
+            )
             .child(TextField {
                 input: cx.entity(),
                 theme,

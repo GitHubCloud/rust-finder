@@ -350,6 +350,30 @@ impl Explorer {
                 },
             ),
         ];
+        llm_key.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr!("sk-… (paste your API key)", "sk-…（粘贴你的 API Key）"),
+                cx,
+            )
+        });
+        llm_base.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr!(
+                    "e.g. https://api.deepseek.com/v1 (blank = OpenAI)",
+                    "例：https://api.deepseek.com/v1（留空用 OpenAI）"
+                ),
+                cx,
+            )
+        });
+        llm_model.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr!(
+                    "e.g. deepseek-chat (blank = gpt-4o-mini)",
+                    "例：deepseek-chat（留空用 gpt-4o-mini）"
+                ),
+                cx,
+            )
+        });
         let llm_draft = config.llm.clone();
         let show_llm_dialog = !config.onboarding_done;
         let search_input = cx.new(|cx| TextInput::new("", 0..0, cx));
@@ -2716,7 +2740,8 @@ impl Explorer {
     ) -> impl IntoElement {
         let this = cx.entity();
         let first_run = self.llm_dialog_first_run;
-        let field = |label: String, input: Entity<TextInput>, placeholder: &'static str| {
+        let field = |label: String, input: Entity<TextInput>| {
+            let field_id = SharedString::from(format!("llm-field-{label}"));
             div()
                 .flex()
                 .flex_col()
@@ -2724,6 +2749,7 @@ impl Explorer {
                 .child(div().text_xs().text_color(t.secondary_text).child(label))
                 .child(
                     div()
+                        .id(field_id)
                         .w_full()
                         .h(px(28.0))
                         .px_2()
@@ -2733,8 +2759,8 @@ impl Explorer {
                         .border_1()
                         .border_color(t.border)
                         .bg(t.background)
-                        .child(div().flex_1().min_w_0().child(input))
-                        .when(placeholder.is_empty(), |el| el),
+                        .hover(move |s: StyleRefinement| s.border_color(t.accent))
+                        .child(div().flex_1().min_w_0().child(input)),
                 )
         };
         let this_cancel = this.clone();
@@ -2792,19 +2818,13 @@ impl Explorer {
                     )
                     .child(field(
                         tr!("API Key", "API Key").to_string(),
-                        self.llm_key.clone(),
-                        "",
-                    ))
+                        self.llm_key.clone(),))
                     .child(field(
                         tr!("Base URL (optional)", "Base URL（可选）").to_string(),
-                        self.llm_base.clone(),
-                        "",
-                    ))
+                        self.llm_base.clone(),))
                     .child(field(
                         tr!("Model (optional)", "模型（可选）").to_string(),
-                        self.llm_model.clone(),
-                        "",
-                    ))
+                        self.llm_model.clone(),))
                     .child(
                         div().text_xs().text_color(t.secondary_text).child(tr!(
                             "Leave base URL and model empty for OpenAI (gpt-4o-mini). Examples: https://api.deepseek.com/v1 with model deepseek-chat; http://localhost:11434/v1 for Ollama.",
