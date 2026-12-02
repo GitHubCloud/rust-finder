@@ -20,7 +20,6 @@ use gpui::{
 
 use crate::menus::*;
 use crate::tr;
-use gpui::rgb;
 
 /// Attach a typed `on_action` listener for every menu-bar action, all routed
 /// to [`Explorer::on_menu_named`] by name.
@@ -2401,101 +2400,6 @@ impl Explorer {
             ))
     }
 
-    /// The light/dark pill switch at the bottom of the sidebar. Mirrors the
-    /// effective appearance; clicking pins the opposite one.
-    fn render_appearance_switch(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
-        let dark = matches!(
-            theme::effective_appearance(cx),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        let width = px(58.0);
-        let height = px(32.0);
-        let knob = px(26.0);
-        let knob_x = if dark {
-            px(2.0)
-        } else {
-            width - knob - px(2.0)
-        };
-        let (bg, knob_bg, icon_bg) = if dark {
-            (rgb(0x1c1c1e), rgb(0xffffff), rgb(0x3a3a3c))
-        } else {
-            (rgb(0xececee), rgb(0x2c2c2e), rgb(0xc7c7cc))
-        };
-        div()
-            .id("appearance-switch")
-            .tooltip(move |_w, cx| {
-                cx.new(|_| TooltipLabel {
-                    text: SharedString::from(tr!(
-                        "Switch between light and dark appearance",
-                        "切换浅色 / 深色外观"
-                    )),
-                })
-                .into()
-            })
-            .w(width)
-            .h(height)
-            .flex_shrink_0()
-            .relative()
-            .rounded_full()
-            .bg(bg)
-            .border_1()
-            .border_color(t.border)
-            .cursor_pointer()
-            .hover(move |s: StyleRefinement| s.border_color(t.accent))
-            .on_click(move |_e, _w, cx| {
-                this.update(cx, |this, cx| {
-                    let next = if dark {
-                        AppearanceSetting::Light
-                    } else {
-                        AppearanceSetting::Dark
-                    };
-                    this.set_appearance(next, cx);
-                });
-            })
-            // Moon on the right, sun on the left.
-            .child(
-                div()
-                    .absolute()
-                    .right(px(10.0))
-                    .top_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_base()
-                    .line_height(px(20.0))
-                    .text_color(if dark { rgb(0xf5f5f7) } else { icon_bg })
-                    .child("☾"),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(10.0))
-                    .top_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_base()
-                    .line_height(px(20.0))
-                    .text_color(if dark { icon_bg } else { rgb(0x1d1d1f) })
-                    .child("☀"),
-            )
-            .child(
-                div()
-                    .id(ElementId::NamedInteger(
-                        "appearance-knob".into(),
-                        dark as u64,
-                    ))
-                    .absolute()
-                    .left(knob_x)
-                    .top(px((height - knob).as_f32() / 2.0))
-                    .size(knob)
-                    .rounded_full()
-                    .bg(knob_bg)
-                    .shadow_sm(),
-            )
-    }
-
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
         let make_item = |id: SharedString, label: String, path: PathBuf, is_current: bool| {
@@ -2570,8 +2474,6 @@ impl Explorer {
             .border_color(t.border)
             .child(sidebar_section(tr!("Favorites", "个人收藏"), t, favorites))
             .child(sidebar_section(tr!("Locations", "位置"), t, locations))
-            .child(div().flex_1())
-            .child(self.render_appearance_switch(t, cx))
     }
 
     fn render_content(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
