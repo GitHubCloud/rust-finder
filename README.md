@@ -13,7 +13,7 @@
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-[中文文档](README-zh.md) · [Roadmap & progress board](PLAN.md)
+[中文文档](README-zh.md)
 
 ---
 
@@ -454,8 +454,6 @@ Coverage highlights: directory ordering and hidden files, size/date formatting, 
 `v0.3`: Rust Finder rename, new icon, native menu bar, i18n, column view, AI search with folder scoping, debug mode, draggable scrollbar.
 
 Next up: resizable columns · system clipboard interop · Quick Look · tabs / multiple windows · batch rename · archive support.
-
-See [PLAN.md](PLAN.md) for the live progress board and acceptance criteria.
 
 ---
 

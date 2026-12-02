@@ -13,7 +13,7 @@
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-[English](README.md) · [路线图与进度看板](PLAN.md)
+[English](README.md)
 
 ---
 
@@ -454,8 +454,6 @@ cargo fmt --all
 `v0.3`：更名 Rust Finder、新图标、原生菜单栏、i18n、分栏视图、带文件夹范围的 AI 搜索、调试模式、可拖拽滚动条。
 
 接下来：列宽可调 · 系统剪贴板互通 · Quick Look · 标签页 / 多窗口 · 批量重命名 · 压缩包支持。
-
-实时进度与验收标准见 [PLAN.md](PLAN.md)。
 
 ---
 
