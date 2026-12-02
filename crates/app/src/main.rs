@@ -1,4 +1,4 @@
-//! Explorer — a clean, keyboard-friendly macOS file manager built with GPUI.
+//! Rust Finder — a clean, keyboard-friendly macOS file manager built with GPUI.
 //!
 //! Layout of the crate:
 //! - `explorer` — the main view (state, navigation, selection, rendering)
@@ -31,7 +31,7 @@ fn run() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Explorer".into()),
+                    title: Some("Rust Finder".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

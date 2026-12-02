@@ -1,4 +1,4 @@
-# Explorer.rs — 基于 Rust + GPUI 的 macOS 文件管理器 · 工作计划
+# Rust Finder（原 Explorer.rs）— 基于 Rust + GPUI 的 macOS 文件管理器 · 工作计划
 
 > 目标：做一个界面干净清爽、操作便捷人性的 macOS 文件管理器，定位类似 Windows Explorer。
 > 本文档是唯一的进度看板：每完成一项，把 `[ ]` 改成 `[x]`。
@@ -199,3 +199,13 @@
 - [ ] 系统剪贴板互通（与 Finder ⌘C/⌘V）
 - [ ] 空格 Quick Look 预览
 - [ ] 标签页 / 多窗口
+
+---
+
+## 8. 改名与品牌（v0.3）
+
+- [x] 项目更名为 **Rust Finder**：包名 `rust-finder-core` / `rust-finder-platform` / `rust-finder-app`，二进制 `RustFinder`
+- [x] 应用 bundle `Rust Finder.app`、bundle id `com.liuclo.RustFinder`、DMG `RustFinder.dmg`
+- [x] 配置目录迁移：`~/Library/Application Support/Explorer` → `RustFinder`，首次启动自动搬运（含 API Key）
+- [x] 新图标：程序化绘制（访达蓝 + 白色文件夹 + Ferris 的眼睛与钳子 + 微笑）
+- [x] 窗口标题、菜单栏文案、日志前缀（`[rust-finder]`）、启动目录环境变量 `RUST_FINDER_START_DIR`

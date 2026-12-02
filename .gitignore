@@ -3,4 +3,4 @@
 .DS_Store
 /.cargo-home
 /dist
-/packaging/Explorer.iconset
+/packaging/rust-finder.iconset

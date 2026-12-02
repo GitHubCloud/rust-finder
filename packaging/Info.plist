@@ -5,17 +5,17 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>Explorer</string>
+	<string>RustFinder</string>
 	<key>CFBundleIconFile</key>
-	<string>icon</string>
+	<string>rust-finder</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.liuclo.Explorer</string>
+	<string>com.liuclo.RustFinder</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Explorer</string>
+	<string>Rust Finder</string>
 	<key>CFBundleDisplayName</key>
-	<string>Explorer</string>
+	<string>Rust Finder</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
-use explorer_core::ai::LlmConfig;
+use rust_finder_core::ai::LlmConfig;
 
 /// Whether the UI follows the system appearance or is pinned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -61,16 +61,35 @@ impl Config {
 
 impl Config {
     pub fn path() -> PathBuf {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
+        Self::app_support_dir()
+            .join("RustFinder")
+            .join("config.json")
+    }
+
+    /// Where the pre-rename build kept its settings; read once for migration.
+    fn legacy_path() -> PathBuf {
+        Self::app_support_dir().join("Explorer").join("config.json")
+    }
+
+    fn app_support_dir() -> PathBuf {
+        std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::home_dir().map(|h| h.join("Library/Application Support")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("Explorer").join("config.json")
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// Load the config, falling back to defaults if it is missing or broken.
     pub fn load() -> Config {
-        Self::load_from(&Self::path())
+        let path = Self::path();
+        if path.exists() {
+            return Self::load_from(&path);
+        }
+        // Migrate settings (API key included) from the pre-rename app.
+        let legacy = Self::load_from(&Self::legacy_path());
+        if legacy != Config::default() {
+            let _ = legacy.save_to(&path);
+        }
+        legacy
     }
 
     pub fn load_from(path: &Path) -> Config {

@@ -1,5 +1,5 @@
 [package]
-name = "explorer-platform"
+name = "rust-finder-platform"
 description = "macOS bridges for the Explorer app (system icons, …), kept away from the UI code"
 version.workspace = true
 edition.workspace = true

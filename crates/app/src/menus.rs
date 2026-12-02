@@ -9,7 +9,7 @@
 use gpui::{actions, App, KeyBinding, Menu, MenuItem};
 
 use crate::config::{AppearanceSetting, LangSetting};
-use explorer_core::{SortKey, SortOrder};
+use rust_finder_core::{SortKey, SortOrder};
 
 /// Everything the menus display as state (check marks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,12 +137,12 @@ pub fn install(cx: &mut App, s: &MenuState) {
 
     cx.set_menus([
         // App menu
-        Menu::new("Explorer").items([
+        Menu::new("Rust Finder").items([
             MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(t.pick("Hide Explorer", "隐藏 Explorer"), Hide),
+            MenuItem::action(t.pick("Hide Rust Finder", "隐藏 Rust Finder"), Hide),
             MenuItem::separator(),
-            MenuItem::action(t.pick("Quit Explorer", "退出 Explorer"), Quit),
+            MenuItem::action(t.pick("Quit Rust Finder", "退出 Rust Finder"), Quit),
         ]),
         // File
         Menu::new(t.pick("File", "文件")).items([

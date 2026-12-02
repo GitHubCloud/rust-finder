@@ -1,5 +1,5 @@
 [package]
-name = "explorer-core"
+name = "rust-finder-core"
 description = "File system domain logic for the Explorer app (no UI dependencies)"
 version.workspace = true
 edition.workspace = true

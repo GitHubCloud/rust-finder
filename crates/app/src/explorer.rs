@@ -6,17 +6,17 @@ use std::{collections::HashMap, path::PathBuf, process::Command, rc::Rc, time::D
 use futures::channel::mpsc;
 use notify::Watcher as _;
 
-use explorer_core::ai::{self, AiFilter, LlmConfig, SearchContext};
-use explorer_core::search::{self, SearchHit};
-use explorer_core::{
-    format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
-};
 use gpui::{
     div, ease_in_out, list, point, prelude::*, px, uniform_list, Animation, AnimationExt,
     AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, ExternalDragPayload,
     ExternalPaths, FileDragPaths, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
     SharedString, Stateful, StyleRefinement, Subscription, Task, TouchPhase, Window,
+};
+use rust_finder_core::ai::{self, AiFilter, LlmConfig, SearchContext};
+use rust_finder_core::search::{self, SearchHit};
+use rust_finder_core::{
+    format_modified, ops, read_dir, sort_entries_by, EntryKind, FileEntry, SortKey, SortOrder,
 };
 
 use crate::menus::*;
@@ -311,7 +311,8 @@ impl Explorer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         // Test hook / power-user override for the directory shown at launch.
-        let start = std::env::var_os("EXPLORER_START_DIR")
+        let start = std::env::var_os("RUST_FINDER_START_DIR")
+            .or_else(|| std::env::var_os("EXPLORER_START_DIR"))
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| home.clone());
@@ -520,7 +521,7 @@ impl Explorer {
             return;
         };
         let root = self.current_dir.clone();
-        let opts = explorer_core::search::SearchOptions {
+        let opts = rust_finder_core::search::SearchOptions {
             include_hidden: self.show_hidden,
             ..Default::default()
         };
@@ -2413,7 +2414,7 @@ impl Explorer {
             message.as_ref()
         );
         if self.config.debug {
-            eprintln!("[explorer] {line}");
+            eprintln!("[rust-finder] {line}");
             self.logs.push(line);
             self.log_scroll.scroll_to_bottom();
             if self.logs.len() > 400 {
@@ -3816,7 +3817,7 @@ impl Explorer {
                         tr!("Permissions", "权限"),
                         format!(
                             "{} ({:o})",
-                            explorer_core::permission_string(e.mode),
+                            rust_finder_core::permission_string(e.mode),
                             e.mode & 0o777
                         ),
                         t,
@@ -3850,7 +3851,7 @@ impl Explorer {
                     .child(meta_row(tr!("Files", "文件"), (n - dirs).to_string(), t))
                     .child(meta_row(
                         tr!("Total size", "总大小"),
-                        explorer_core::format_size(bytes),
+                        rust_finder_core::format_size(bytes),
                         t,
                     ))
                     .into_any_element()

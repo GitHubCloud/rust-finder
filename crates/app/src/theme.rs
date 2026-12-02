@@ -44,7 +44,7 @@ fn system_accent() -> Rgba {
             return color;
         }
     }
-    let color = explorer_platform::accent_color()
+    let color = rust_finder_platform::accent_color()
         .map(|(r, g, b)| rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
         .unwrap_or(rgb(0x0a84ff));
     *slot = Some((Instant::now(), color));

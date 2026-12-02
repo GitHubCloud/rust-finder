@@ -1,17 +1,17 @@
 [package]
-name = "explorer-app"
+name = "rust-finder-app"
 description = "A clean, keyboard-friendly macOS file manager built with GPUI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "explorer"
+name = "RustFinder"
 path = "src/main.rs"
 
 [dependencies]
-explorer-core = { path = "../core" }
-explorer-platform = { path = "../platform" }
+rust-finder-core = { path = "../core" }
+rust-finder-platform = { path = "../platform" }
 image.workspace = true
 smallvec.workspace = true
 serde.workspace = true

@@ -1159,50 +1159,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "explorer-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "explorer-core",
- "explorer-platform",
- "futures",
- "gpui",
- "gpui_platform",
- "image",
- "log",
- "notify",
- "serde",
- "serde_json",
- "smallvec",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "explorer-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "fuzzy-matcher",
- "ignore",
- "serde",
- "serde_json",
- "trash",
- "ureq",
-]
-
-[[package]]
-name = "explorer-platform"
-version = "0.1.0"
-dependencies = [
- "image",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
 name = "exr"
 version = "1.74.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4050,6 +4006,50 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rust-finder-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "log",
+ "notify",
+ "rust-finder-core",
+ "rust-finder-platform",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "rust-finder-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "fuzzy-matcher",
+ "ignore",
+ "serde",
+ "serde_json",
+ "trash",
+ "ureq",
+]
+
+[[package]]
+name = "rust-finder-platform"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

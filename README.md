@@ -1,6 +1,8 @@
-# Explorer
+# Rust Finder
 
-一个用 **Rust + GPUI** 从零打造的 macOS 文件管理器，定位类似 Windows Explorer：界面干净清爽，操作便捷人性。
+一个用 **Rust + GPUI** 从零打造的 macOS 文件管理器：界面干净清爽，操作便捷人性，定位是 Finder 的轻量替代 + AI 语义搜索。
+
+**名字**：Rust Finder = Finder 式的文件管理 + Rust（吉祥物 Ferris）。应用图标是访达的蓝色圆角与白色文件夹，配上 Ferris 从文件夹后探出的眼睛和钳子——图标由代码程序化绘制（[make_icon.rs](crates/platform/examples/make_icon.rs)），不依赖任何设计资源。
 
 > 状态：**v0.1.0**（M1–M6 全部完成；可打包为 .app / DMG）。项目处于早期开发阶段，详见 [工作计划](PLAN.md)。
 
@@ -76,7 +78,7 @@
 
 | 多语言 | 简体中文 / English；默认跟随系统 `LANG`，可在 ⚙ 设置菜单中固定（即时生效） |
 | 外观 | 跟随系统 / 浅色 / 深色，⚙ 设置菜单切换，即时生效并持久化 |
-| 设置 | 保存在 `~/Library/Application Support/Explorer/config.json`（外观、语言、LLM Key、AI 开关、引导标记），损坏或缺失时回退默认值 |
+| 设置 | 保存在 `~/Library/Application Support/RustFinder/config.json`（首次启动自动从旧版 `Explorer/` 迁移）（外观、语言、LLM Key、AI 开关、引导标记），损坏或缺失时回退默认值 |
 
 | AI 语义搜索 | 搜索框右侧 ✨ 开关；开启后用自然语言描述（如“我昨天做的那个PPT”），LLM 把它转成结构化过滤条件（类型 / 关键词 / 日期范围 / 大小 / **文件夹范围**），**在本机**对索引（≤2 万条）打分排序。提到项目名（如“chatbot-service 中的 markdown”）时会自动向上找到该文件夹并以它为索引根——只有查询本身离开电脑，文件列表不上传 |
 | LLM 配置 | 首次启动弹出引导，保存或“稍后配置”后不再弹出；随时可在 菜单栏 › 设置 › AI 搜索设置 中配置。OpenAI 兼容接口（Base URL + 模型可填，默认 OpenAI gpt-4o-mini；DeepSeek、Moonshot、Ollama 均可）。Key 保存在本机 `config.json` |
@@ -132,7 +134,7 @@ rustup component add rustfmt clippy
 
 # 3. 克隆并运行
 git clone <repo-url> && cd file-explorer
-cargo run -p explorer-app
+cargo run -p rust-finder-app
 ```
 
 首次构建会拉取 Zed 仓库（GPUI 以 git 依赖引入）并编译数百个 crate，**大约需要 5–10 分钟**；之后增量构建只需几秒。
@@ -146,21 +148,21 @@ cargo run -p explorer-app
 ### 开发构建
 
 ```bash
-cargo run -p explorer-app            # 编译并启动（debug）
-cargo build -p explorer-app          # 只编译 → target/debug/explorer
+cargo run -p rust-finder-app            # 编译并启动（debug）
+cargo build -p rust-finder-app          # 只编译 → target/debug/RustFinder
 ```
 
 ### 打包成 .app / DMG
 
 ```bash
-scripts/build-app.sh            # release 构建 → dist/Explorer.app + dist/Explorer.dmg
+scripts/build-app.sh            # release 构建 → dist/Rust Finder.app + dist/RustFinder.dmg
 scripts/build-app.sh --skip-build   # 已经构建过，只打包
-open dist/Explorer.app
+open "dist/Rust Finder.app"
 ```
 
 脚本做的事：拷贝 release 二进制 → 写入 [packaging/Info.plist](packaging/Info.plist) → 生成应用图标（`crates/platform/examples/make_icon.rs` 用 `image` crate 画出 iconset，`iconutil` 转成 icns）→ `codesign` ad-hoc 签名 → `hdiutil` 打出压缩 DMG（内含 `/Applications` 快捷方式）。
 
-> 签名是 **ad-hoc**（本机可运行，无公证人）。首次打开可能需要在"系统设置 › 隐私与安全性"里点"仍要打开"，或执行 `xattr -dr com.apple.quarantine /Applications/Explorer.app`。对外分发请用 Developer ID 签名并公证：`codesign --deep --sign "Developer ID Application: …"` + `notarytool`。
+> 签名是 **ad-hoc**（本机可运行，无公证人）。首次打开可能需要在"系统设置 › 隐私与安全性"里点"仍要打开"，或执行 `xattr -dr com.apple.quarantine "/Applications/Rust Finder.app"`。对外分发请用 Developer ID 签名并公证：`codesign --deep --sign "Developer ID Application: …"` + `notarytool`。
 
 ### 测试与检查
 
@@ -170,10 +172,10 @@ cargo clippy --workspace --all-targets -- -D warnings  # 静态检查，警告�
 cargo fmt --all                                       # 格式化
 ```
 
-`explorer-core` 的文件系统逻辑不依赖 UI，可单独测试：
+`rust-finder-core` 的文件系统逻辑不依赖 UI，可单独测试：
 
 ```bash
-cargo test -p explorer-core
+cargo test -p rust-finder-core
 ```
 
 ### 沙箱 / CI 环境注意事项
@@ -196,7 +198,7 @@ GPUI 仍在快速演进，API 变动频繁。本项目锁定 Zed 仓库的具体
 
 ## 工程规范
 
-- **分层**：文件系统逻辑全部放在 `explorer-core`（`lib.rs` 读取、`ops.rs` 操作），不依赖 gpui，必须可单测；UI 层只做渲染和事件分发
+- **分层**：文件系统逻辑全部放在 `rust-finder-core`（`lib.rs` 读取、`ops.rs` 操作），不依赖 gpui，必须可单测；UI 层只做渲染和事件分发
 - **线程**：文件系统 I/O 不进 UI 线程（M2 起全部异步）
 - **提交前**：`cargo fmt` + `cargo clippy -D warnings` + `cargo test` 必须全过
 - **提交信息**：`<里程碑>: <做了什么>`，例如 `M2: 支持前进后退历史`
@@ -213,10 +215,10 @@ file-explorer/
 ├── packaging/                 # Info.plist、应用图标（iconset → icns）
 ├── scripts/build-app.sh       # 一键打包 .app + DMG
 ├── crates/
-│   ├── core/                  # explorer-core：纯逻辑，无 UI 依赖
-│   │   └── src/{lib,ops}.rs  #   FileEntry、read_dir、sort、format_size、format_modified；ops：重命名/复制/移动/副本/新建/废纸篓
-│   ├── platform/               # explorer-platform：macOS 桥接（NSWorkspace 图标），隔离 objc 调用
-│   └── app/                    # explorer-app：GPUI 入口与视图
+│   ├── core/                  # rust-finder-core：纯逻辑，无 UI 依赖
+│   │   └── src/{lib,ops,ai,search}.rs  #   FileEntry、read_dir、sort、format_size、format_modified；ops：重命名/复制/移动/副本/新建/废纸篓
+│   ├── platform/               # rust-finder-platform：macOS 桥接（NSWorkspace 图标、系统强调色），隔离 objc 调用
+│   └── app/                    # rust-finder-app：GPUI 入口与视图（二进制名 RustFinder）
 │       └── src/
 │           ├── main.rs        #   入口：创建窗口
 │           ├── explorer.rs    #   主视图：状态、异步加载、导航、选择、文件操作、右键菜单、渲染

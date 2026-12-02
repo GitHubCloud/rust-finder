@@ -13,9 +13,9 @@ use std::{
     sync::Arc,
 };
 
-use explorer_core::{EntryKind, FileEntry};
 use gpui::{App, AppContext as _, RenderImage};
 use image::{Frame, RgbaImage};
+use rust_finder_core::{EntryKind, FileEntry};
 use smallvec::smallvec;
 
 /// Icon size in the list rows.
@@ -91,7 +91,7 @@ impl IconCache {
         let cache = Rc::clone(self);
         cx.spawn(async move |cx| {
             let icon = cx
-                .background_spawn(async move { explorer_platform::icon_for_path(&path, size) })
+                .background_spawn(async move { rust_finder_platform::icon_for_path(&path, size) })
                 .await;
             cache.loading.borrow_mut().remove(&k);
             let rendered = icon.and_then(|icon| {
