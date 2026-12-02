@@ -2457,7 +2457,7 @@ impl Render for Explorer {
             .text_color(theme.text)
             .font_family(theme.ui_font.clone())
             .text_sm()
-            .child(self.render_toolbar(&theme, cx))
+            .child(self.render_toolbar(&theme, window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2480,8 +2480,14 @@ impl Render for Explorer {
 }
 
 impl Explorer {
-    fn render_toolbar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(
+        &self,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let hover_ok = !self.overlay_open();
+        let search_focused = self.search_input.read(cx).focus_handle.is_focused(window);
         let this = cx.entity();
 
         let nav_button = |id: &'static str,
@@ -2567,7 +2573,10 @@ impl Explorer {
                     })
             }))
             .child(div().flex_1())
-            .child(self.render_view_toggle(t, cx))
+            .child({
+                let _ = &hover_ok;
+                self.render_view_toggle(t, cx)
+            })
             .child(div().w_2())
             .child(
                 div()
@@ -2580,10 +2589,14 @@ impl Explorer {
                     .gap_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(if self.is_searching() {
+                    .border_color(if search_focused || self.is_searching() {
                         t.accent
                     } else {
                         t.border
+                    })
+                    .when(search_focused, |el| el.shadow_sm())
+                    .when(hover_ok, |el| {
+                        el.hover(move |s: StyleRefinement| s.border_color(t.accent))
                     })
                     .bg(t.background)
                     .text_color(t.secondary_text)
@@ -2719,14 +2732,13 @@ impl Explorer {
             } else {
                 t.disabled
             })
-            .when(configured, |el| {
-                el.cursor_pointer()
-                    .when(hover_ok, |el| {
-                        el.hover(move |s: StyleRefinement| s.bg(t.hover))
-                    })
-                    .on_click(move |_e, window, cx| {
-                        this.update(cx, |this, cx| this.toggle_ai_search(window, cx));
-                    })
+            // Always clickable: without a key it opens the setup dialog.
+            .cursor_pointer()
+            .when(hover_ok, |el| {
+                el.hover(move |s: StyleRefinement| s.bg(t.hover))
+            })
+            .on_click(move |_e, window, cx| {
+                this.update(cx, |this, cx| this.toggle_ai_search(window, cx));
             })
             .child("✨")
     }
@@ -2735,13 +2747,14 @@ impl Explorer {
     fn render_llm_dialog(
         &self,
         t: &Theme,
-        _window: &Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity();
         let first_run = self.llm_dialog_first_run;
         let field = |label: String, input: Entity<TextInput>| {
             let field_id = SharedString::from(format!("llm-field-{label}"));
+            let focused = input.read(cx).focus_handle.is_focused(window);
             div()
                 .flex()
                 .flex_col()
@@ -2757,7 +2770,8 @@ impl Explorer {
                         .items_center()
                         .rounded_md()
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(if focused { t.accent } else { t.border })
+                        .when(focused, |el| el.shadow_sm())
                         .bg(t.background)
                         .hover(move |s: StyleRefinement| s.border_color(t.accent))
                         .child(div().flex_1().min_w_0().child(input)),
