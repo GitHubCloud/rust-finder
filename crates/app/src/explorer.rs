@@ -278,6 +278,9 @@ pub struct Explorer {
     show_llm_dialog: bool,
     /// True while the dialog is the first-run invitation (different copy).
     llm_dialog_first_run: bool,
+    /// Scrollbar thumb being dragged: the state it scrolls, plus (mouse y at
+    /// press, thumb top, content max offset, thumb travel distance).
+    scrollbar_drag: Option<(ListState, Pixels, Pixels, Pixels, Pixels)>,
     /// Timestamped debug lines shown in the bottom panel when enabled.
     logs: Vec<String>,
     /// Scroll state of the debug panel.
@@ -464,6 +467,7 @@ impl Explorer {
             _llm_subs: llm_subs,
             show_llm_dialog,
             llm_dialog_first_run: show_llm_dialog,
+            scrollbar_drag: None,
             logs: Vec::new(),
             log_scroll: ScrollHandle::new(),
             column_count_seen: 0,
@@ -2699,6 +2703,17 @@ impl Render for Explorer {
             CloseWindow,
         );
         root.on_scroll(cx.listener(Self::on_scroll_wheel))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _w, cx| {
+                this.on_scrollbar_drag(event.position, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, _cx| this.end_scrollbar_drag()),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, _cx| this.end_scrollbar_drag()),
+            )
             .on_mouse_down(MouseButton::Left, move |_e, window, cx| {
                 let focus_handle = focus_handle_for_click.clone();
                 // Clicking anywhere in the window brings keyboard focus back.
@@ -3595,6 +3610,7 @@ impl Explorer {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .relative()
                     .when(loading, |el| el.opacity(0.6))
                     // Clicking empty space clears the selection; right-click
                     // opens the folder menu.
@@ -3611,7 +3627,8 @@ impl Explorer {
                             this.on_empty_area_right_click(event, window, cx)
                         });
                     })
-                    .child(body),
+                    .child(body)
+                    .child(self.render_scrollbar(t, cx)),
             )
             .into_any_element()
     }
@@ -3844,6 +3861,118 @@ impl Explorer {
                     .child(tr!("Inspector", "检查器")),
             )
             .child(body)
+    }
+
+    /// The list state that owns the vertical scrolling right now.
+    fn active_list_state(&self) -> ListState {
+        match self.view_mode {
+            ViewMode::Grid => self.grid_state.clone(),
+            _ => self.list_state.clone(),
+        }
+    }
+
+    /// Begin dragging the scrollbar thumb.
+    fn begin_scrollbar_drag(
+        &mut self,
+        mouse_y: Pixels,
+        thumb_top: Pixels,
+        max_offset: Pixels,
+        track_space: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.active_list_state();
+        state.scrollbar_drag_started();
+        self.scrollbar_drag = Some((state, mouse_y, thumb_top, max_offset, track_space));
+        cx.notify();
+    }
+
+    fn on_scrollbar_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((state, start_y, start_top, max_offset, track_space)) =
+            self.scrollbar_drag.clone()
+        else {
+            return;
+        };
+        if track_space <= px(0.) || max_offset <= px(0.) {
+            return;
+        }
+        let moved = position.y - start_y;
+        let thumb_top = (start_top + moved).clamp(px(0.), track_space);
+        let scroll_top = thumb_top / track_space * max_offset;
+        // `set_offset_from_scrollbar` takes the negative of the scroll offset.
+        state.set_offset_from_scrollbar(point(px(0.), -scroll_top));
+        cx.notify();
+    }
+
+    fn end_scrollbar_drag(&mut self) {
+        if let Some((state, ..)) = self.scrollbar_drag.take() {
+            state.scrollbar_drag_ended();
+        }
+    }
+
+    /// A visible, draggable scrollbar on the right edge of the content area.
+    fn render_scrollbar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.active_list_state();
+        let max_offset = state.max_offset_for_scrollbar().y;
+        let viewport_h = state.viewport_bounds().size.height;
+        if max_offset <= px(0.) || viewport_h <= px(0.) {
+            return div().into_any_element();
+        }
+        let current = (-state.scroll_px_offset_for_scrollbar().y).clamp(px(0.), max_offset);
+        let total = (viewport_h + max_offset).as_f32();
+        let vp = viewport_h.as_f32();
+        let thumb_h = px((vp * vp / total.max(1.0)).max(32.0)).min(viewport_h);
+        let track_space = viewport_h - thumb_h;
+        let fraction = if max_offset > px(0.) {
+            (current / max_offset).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let thumb_top = track_space * fraction;
+        let this = cx.entity();
+        let dragging = self.scrollbar_drag.is_some();
+        let (track, thumb) = if dragging {
+            (gpui::rgba(0x00000022), t.secondary_text)
+        } else {
+            (gpui::rgba(0x00000000), gpui::rgba(0x88888855))
+        };
+        div()
+            .id("scrollbar-track")
+            .absolute()
+            .right(px(0.0))
+            .top(px(0.0))
+            .h_full()
+            .w(px(10.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(track)
+            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("scrollbar-thumb")
+                    .absolute()
+                    .top(thumb_top)
+                    .w(px(6.0))
+                    .h(thumb_h)
+                    .rounded_full()
+                    .bg(thumb)
+                    .hover(move |s: StyleRefinement| s.bg(t.secondary_text))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |event, _w, cx| {
+                        cx.stop_propagation();
+                        let max_offset = max_offset;
+                        this.update(cx, |this, cx| {
+                            this.begin_scrollbar_drag(
+                                event.position.y,
+                                thumb_top,
+                                max_offset,
+                                track_space,
+                                cx,
+                            )
+                        });
+                    }),
+            )
+            .into_any_element()
     }
 
     /// The debug console: the last few hundred log lines, monospaced.
