@@ -2813,44 +2813,56 @@ impl Explorer {
                 Self::go_forward,
             ))
             .child(div().w_2())
-            .children(crumbs.into_iter().enumerate().map(|(i, (label, path))| {
-                let this = this.clone();
-                let (this_drop, path_drop) = (this.clone(), path.clone());
+            .child(
+                // Breadcrumbs shrink and are clipped from the start, so the
+                // current folder stays visible and the search box never gets
+                // pushed out of the window.
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap_0p5()
-                    .child(
-                        attach_drop_only(
-                            div(),
-                            ElementId::NamedInteger("crumb".into(), i as u64),
-                            path_drop,
-                            this_drop,
-                            t,
-                        )
-                        .id(ElementId::NamedInteger("crumb".into(), i as u64))
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_color(if i == last { t.text } else { t.secondary_text })
-                        .cursor_pointer()
-                        .when(hover_ok, |el| {
-                            el.hover(move |s: StyleRefinement| s.bg(t.hover))
-                        })
-                        .on_click(move |_e, _w, cx| {
-                            this.update(cx, |this, cx| this.navigate(path.clone(), cx));
-                        })
-                        .child(label),
-                    )
-                    .when(i < last, |el| {
-                        el.child(div().text_color(t.secondary_text).child("›"))
-                    })
-            }))
-            .child(div().flex_1())
-            .child({
-                let _ = &hover_ok;
-                self.render_view_toggle(t, cx)
-            })
+                    .justify_end()
+                    .gap_1()
+                    .children(crumbs.into_iter().enumerate().map(|(i, (label, path))| {
+                        let this = this.clone();
+                        let (this_drop, path_drop) = (this.clone(), path.clone());
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                attach_drop_only(
+                                    div(),
+                                    ElementId::NamedInteger("crumb".into(), i as u64),
+                                    path_drop,
+                                    this_drop,
+                                    t,
+                                )
+                                .id(ElementId::NamedInteger("crumb".into(), i as u64))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(if i == last { t.text } else { t.secondary_text })
+                                .cursor_pointer()
+                                .when(hover_ok, |el| {
+                                    el.hover(move |s: StyleRefinement| s.bg(t.hover))
+                                })
+                                .on_click(move |_e, _w, cx| {
+                                    this.update(cx, |this, cx| this.navigate(path.clone(), cx));
+                                })
+                                .child(label),
+                            )
+                            .when(i < last, |el| {
+                                el.child(div().text_color(t.secondary_text).child("›"))
+                            })
+                    })),
+            )
+            .child(div().w_2())
+            .child(div().flex_shrink_0().child(self.render_view_toggle(t, cx)))
             .child(div().w_2())
             .child(
                 div()
