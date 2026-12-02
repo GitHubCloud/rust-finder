@@ -19,6 +19,7 @@ pub struct MenuState {
     pub view_mode: ViewModeAction,
     pub sort: (SortKey, SortOrder),
     pub show_hidden: bool,
+    pub debug: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
 }
@@ -31,6 +32,7 @@ impl Default for MenuState {
             view_mode: ViewModeAction::List,
             sort: (SortKey::Name, SortOrder::Ascending),
             show_hidden: false,
+            debug: false,
             can_go_back: false,
             can_go_forward: false,
         }
@@ -71,6 +73,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         LlmSettings,
+        ToggleDebug,
         Minimize,
         Zoom,
         CloseWindow,
@@ -195,6 +198,7 @@ pub fn install(cx: &mut App, s: &MenuState) {
         // Explorer-specific settings live under "Explorer" in Help-like place
         Menu::new(t.pick("Settings", "设置")).items([
             MenuItem::action(t.pick("AI Search…", "AI 搜索设置…"), LlmSettings),
+            MenuItem::action(t.pick("Debug Mode", "调试模式"), ToggleDebug).checked(s.debug),
             MenuItem::separator(),
             MenuItem::submenu(
                 Menu::new(t.pick("Appearance", "外观")).items([

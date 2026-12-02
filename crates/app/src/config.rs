@@ -48,6 +48,8 @@ pub struct Config {
     /// Set once the first-run invitation has been shown (answered or skipped);
     /// it is never shown again.
     pub onboarding_done: bool,
+    /// Show the debug log panel and verbose logging.
+    pub debug: bool,
 }
 
 impl Config {

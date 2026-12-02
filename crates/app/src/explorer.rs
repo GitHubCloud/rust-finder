@@ -278,6 +278,10 @@ pub struct Explorer {
     show_llm_dialog: bool,
     /// True while the dialog is the first-run invitation (different copy).
     llm_dialog_first_run: bool,
+    /// Timestamped debug lines shown in the bottom panel when enabled.
+    logs: Vec<String>,
+    /// Scroll state of the debug panel.
+    log_scroll: ScrollHandle,
     /// Number of columns rendered last frame; a growth scrolls the strip.
     column_count_seen: usize,
 }
@@ -460,6 +464,8 @@ impl Explorer {
             _llm_subs: llm_subs,
             show_llm_dialog,
             llm_dialog_first_run: show_llm_dialog,
+            logs: Vec::new(),
+            log_scroll: ScrollHandle::new(),
             column_count_seen: 0,
         };
         this.refresh_menus(cx);
@@ -519,11 +525,22 @@ impl Explorer {
         self.rename = None;
         self.load_state = LoadState::Loading;
         cx.notify();
+        let query_for_log = query.clone();
         cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
             let hits = cx
                 .background_spawn(async move { search::search(&root, &query, opts) })
                 .await;
+            let elapsed = started.elapsed();
             this.update(cx, |this, cx| {
+                this.log(
+                    format!(
+                        "fuzzy search “{query_for_log}”: {} hits in {} ms",
+                        hits.len(),
+                        elapsed.as_millis()
+                    ),
+                    cx,
+                );
                 if generation != this.search_generation || !this.is_searching() {
                     return;
                 }
@@ -593,14 +610,37 @@ impl Explorer {
         self.rename = None;
         self.load_state = LoadState::Loading;
         cx.notify();
+        self.log(
+            format!("AI search “{query}” → {}", cfg.base_url_or_default()),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
             let index = cx
                 .background_spawn(async move { ai::build_index(&root, show_hidden) })
                 .await;
+            let index_ms = started.elapsed().as_millis();
+            let llm_started = std::time::Instant::now();
             let filter = cx
                 .background_spawn(async move { ai::interpret(&query, &cfg) })
                 .await;
+            let llm_ms = llm_started.elapsed().as_millis();
             this.update(cx, |this, cx| {
+                match &filter {
+                    Ok(f) => this.log(
+                        format!(
+                            "AI filter (llm {} ms): {}",
+                            llm_ms,
+                            serde_json::to_string(f).unwrap_or_default()
+                        ),
+                        cx,
+                    ),
+                    Err(err) => this.log(format!("AI filter failed (llm {llm_ms} ms): {err}"), cx),
+                }
+                this.log(
+                    format!("AI index: {} entries in {index_ms} ms", index.len()),
+                    cx,
+                );
                 if generation != this.search_generation || !this.is_searching() {
                     return;
                 }
@@ -618,6 +658,14 @@ impl Explorer {
                 };
                 let today = chrono::Local::now().date_naive();
                 let matched = ai::apply_filter(&index, &filter, today);
+                this.log(
+                    format!(
+                        "AI result: {} matches in {} ms",
+                        matched.len(),
+                        started.elapsed().as_millis()
+                    ),
+                    cx,
+                );
                 let root = this.current_dir.clone();
                 let hits: Vec<SearchHit> = matched
                     .into_iter()
@@ -768,12 +816,26 @@ impl Explorer {
             self.search_generation += 1;
         }
 
+        self.log(format!("open {}", self.current_dir.display()), cx);
         cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
             let result = cx
                 .background_spawn(async move { read_dir(&dir, show_hidden) })
                 .await;
-            this.update(cx, |this, cx| this.finish_load(generation, result, cx))
-                .ok();
+            let elapsed = started.elapsed();
+            this.update(cx, |this, cx| {
+                let summary = match &result {
+                    Ok(entries) => format!(
+                        "read_dir ok: {} entries in {} ms",
+                        entries.len(),
+                        elapsed.as_millis()
+                    ),
+                    Err(err) => format!("read_dir failed after {} ms: {err}", elapsed.as_millis()),
+                };
+                this.log(summary, cx);
+                this.finish_load(generation, result, cx)
+            })
+            .ok();
         })
         .detach();
 
@@ -917,10 +979,14 @@ impl Explorer {
             this.update(cx, |this, cx| {
                 match result {
                     Ok((msg, select)) => {
+                        this.log(format!("operation: {msg}"), cx);
                         this.show_notice(msg, NoticeKind::Info, cx);
                         this.pending_select = select;
                     }
-                    Err(err) => this.show_notice(err.to_string(), NoticeKind::Error, cx),
+                    Err(err) => {
+                        this.log(format!("operation failed: {err}"), cx);
+                        this.show_notice(err.to_string(), NoticeKind::Error, cx);
+                    }
                 }
                 this.reload(cx);
             })
@@ -1460,6 +1526,7 @@ impl Explorer {
             },
             sort: self.sort,
             show_hidden: self.show_hidden,
+            debug: self.config.debug,
             can_go_back: self.history.can_go_back(),
             can_go_forward: self.history.can_go_forward(),
         }
@@ -1522,6 +1589,10 @@ impl Explorer {
             "GoUp" => self.go_up(cx),
             "Search" => self.focus_search(window, cx),
             "LlmSettings" => self.open_llm_dialog(false, window, cx),
+            "ToggleDebug" => {
+                let next = !self.config.debug;
+                self.set_debug(next, cx);
+            }
             "ZoomIn" => self.zoom_grid(1.0, cx),
             "ZoomOut" => self.zoom_grid(-1.0, cx),
             "Minimize" => window.minimize_window(),
@@ -2283,6 +2354,40 @@ impl Explorer {
         }
     }
 
+    /// Append a debug line (and mirror it to stderr). Cheap when debug is off.
+    fn log(&mut self, message: impl AsRef<str>, cx: &mut Context<Self>) {
+        let line = format!(
+            "{} {}",
+            chrono::Local::now().format("%H:%M:%S"),
+            message.as_ref()
+        );
+        if self.config.debug {
+            eprintln!("[explorer] {line}");
+            self.logs.push(line);
+            self.log_scroll.scroll_to_bottom();
+            if self.logs.len() > 400 {
+                let excess = self.logs.len() - 400;
+                self.logs.drain(..excess);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_debug(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.debug = enabled;
+        let _ = self.config.save();
+        self.refresh_menus(cx);
+        self.log(
+            if enabled {
+                "debug mode on"
+            } else {
+                "debug mode off"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     /// True while a modal layer (dialog, shortcuts panel, menu) covers the
     /// window. GPUI hover ignores occlusion, so hover styles are switched off
     /// underneath to avoid rows lighting up behind a dialog.
@@ -2541,6 +2646,7 @@ impl Render for Explorer {
             ZoomIn,
             ZoomOut,
             LlmSettings,
+            ToggleDebug,
             Minimize,
             Zoom,
             CloseWindow,
@@ -2569,6 +2675,9 @@ impl Render for Explorer {
                     .child(self.render_content(&theme, window, cx))
                     .child(self.render_inspector(&theme, cx)),
             )
+            .when(self.config.debug, |el| {
+                el.child(self.render_debug_panel(&theme, cx))
+            })
             .child(self.render_status_bar(&theme))
             .when(self.show_shortcuts, |el| {
                 el.child(self.render_shortcuts(&theme, window, cx))
@@ -2685,6 +2794,7 @@ impl Explorer {
                     .id("search-box")
                     .w(px(240.0))
                     .h(px(26.0))
+                    .flex_shrink_0()
                     .px_2()
                     .flex()
                     .items_center()
@@ -2725,7 +2835,15 @@ impl Explorer {
                                 }))
                                 .child("✕"),
                         )
-                    }),
+                    })
+                    .with_animation(
+                        ElementId::NamedInteger(
+                            "search-box-width".into(),
+                            (search_focused || self.is_searching()) as u64,
+                        ),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
+                        |el, delta| el.w(px(240.0 + 80.0 * delta)),
+                    ),
             )
     }
 
@@ -3676,6 +3794,80 @@ impl Explorer {
                     .child(tr!("Inspector", "检查器")),
             )
             .child(body)
+    }
+
+    /// The debug console: the last few hundred log lines, monospaced.
+    fn render_debug_panel(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let lines: Vec<AnyElement> = self
+            .logs
+            .iter()
+            .map(|line| {
+                div()
+                    .w_full()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(line.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("debug-panel")
+            .h(px(140.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .child(
+                div()
+                    .h(px(22.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .gap_3()
+                    .bg(t.sidebar)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.secondary_text)
+                            .child("Debug log"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("debug-clear")
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(t.secondary_text)
+                            .hover(move |s: StyleRefinement| s.bg(t.hover))
+                            .on_click(move |_e, _w, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.logs.clear();
+                                    cx.notify();
+                                });
+                            })
+                            .child("clear"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("debug-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.log_scroll)
+                    .px_3()
+                    .py_1()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(t.secondary_text)
+                    .children(lines),
+            )
     }
 
     fn render_status_bar(&self, t: &Theme) -> impl IntoElement {
